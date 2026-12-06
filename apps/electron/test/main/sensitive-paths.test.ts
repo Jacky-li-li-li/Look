@@ -84,3 +84,49 @@ describe("isSensitivePath", () => {
 		expect(isSensitivePath(path.join(other, ".ssh", "id_rsa"))).toBe(false);
 	});
 });
+
+describe("isHomeDirectory / containsSensitiveImportPath", () => {
+	let tempHome: string;
+	let lookHome: string;
+
+	beforeEach(() => {
+		tempHome = fs.mkdtempSync(path.join(os.tmpdir(), "look-home-"));
+		lookHome = path.join(tempHome, ".look");
+		fs.mkdirSync(lookHome, { recursive: true });
+		fs.mkdirSync(path.join(tempHome, ".ssh"), { recursive: true });
+		fs.writeFileSync(path.join(tempHome, ".ssh", "id_rsa"), "SECRET\n");
+		fs.mkdirSync(path.join(tempHome, "Documents"), { recursive: true });
+		fs.writeFileSync(path.join(tempHome, "Documents", "notes.txt"), "ok\n");
+		vi.stubEnv("HOME", tempHome);
+		vi.stubEnv("LOOK_HOME", lookHome);
+	});
+
+	afterEach(() => {
+		vi.unstubAllEnvs();
+		vi.resetModules();
+		fs.rmSync(tempHome, { recursive: true, force: true });
+	});
+
+	it("treats the home directory itself as the home root", async () => {
+		const { isHomeDirectory } = await loadSensitivePaths();
+		expect(isHomeDirectory(tempHome)).toBe(true);
+		expect(isHomeDirectory(path.join(tempHome, "Documents"))).toBe(false);
+	});
+
+	it("reports ~/.ssh as a sensitive descendant of $HOME", async () => {
+		const { containsSensitiveImportPath } = await loadSensitivePaths();
+		expect(await containsSensitiveImportPath(tempHome)).toBe(true);
+	});
+
+	it("reports a symlink to ~/.ssh under an otherwise safe directory", async () => {
+		const { containsSensitiveImportPath } = await loadSensitivePaths();
+		const docs = path.join(tempHome, "Documents");
+		fs.symlinkSync(path.join(tempHome, ".ssh"), path.join(docs, "keys"));
+		expect(await containsSensitiveImportPath(docs)).toBe(true);
+	});
+
+	it("allows an ordinary directory with no sensitive descendants", async () => {
+		const { containsSensitiveImportPath } = await loadSensitivePaths();
+		expect(await containsSensitiveImportPath(path.join(tempHome, "Documents"))).toBe(false);
+	});
+});

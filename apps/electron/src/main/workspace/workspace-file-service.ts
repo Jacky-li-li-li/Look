@@ -14,7 +14,7 @@ import { ensureProjectSharedDir, getProjectSharedDir } from "@look/shared/look-s
 import type { FileTreeNode, MainToRendererEvent } from "@look/shared/types";
 import type { FSWatcher } from "chokidar";
 import chokidar from "chokidar";
-import { isSensitivePath } from "../security/sensitive-paths.js";
+import { containsSensitiveImportPath, isHomeDirectory, isSensitivePath } from "../security/sensitive-paths.js";
 import { resolveInsideRoot } from "./path-guard.js";
 
 export type WorkspaceFileServiceEventCallback = (event: MainToRendererEvent) => void;
@@ -213,17 +213,36 @@ export class WorkspaceFileService {
 				if (resolved !== homeDir && !resolved.startsWith(prefix)) {
 					throw new Error(`Import source must be within the user home directory: ${source}`);
 				}
+				// Same sensitive boundary as file:read / shared:export. Without this,
+				// ~/.ssh or LOOK_HOME/auth.json can be copied into shared/ and read back
+				// (two-step re-export leak past the direct file:read guard).
+				// Also reject $HOME itself and any directory whose subtree contains a
+				// sensitive path: isSensitivePath(home) is false, so a recursive copy
+				// of $HOME would otherwise smuggle ~/.ssh into shared/. Default
+				// LOOK_HOME (~/.look, inside home) may fail with EINVAL by accident;
+				// that is not a gate.
+				if (isSensitivePath(resolved) || isHomeDirectory(resolved)) {
+					throw new Error(`Import source is a sensitive location: ${source}`);
+				}
 				const srcStat = await this.statSafe(resolved);
 				if (!srcStat) return null;
-				const dest = path.join(destRoot, path.basename(resolved));
+				const realSource = await fs.promises.realpath(resolved);
+				if (isSensitivePath(realSource) || isHomeDirectory(realSource)) {
+					throw new Error(`Import source resolves to a sensitive location: ${source}`);
+				}
+				const realStat = await fs.promises.stat(realSource);
+				if (realStat.isDirectory() && (await containsSensitiveImportPath(realSource))) {
+					throw new Error(`Import source contains a sensitive location: ${source}`);
+				}
+				const dest = path.join(destRoot, path.basename(realSource));
 				const destExists = await this.statSafe(dest);
 				if (destExists) {
-					throw new Error(`Import target already exists: ${path.basename(resolved)}`);
+					throw new Error(`Import target already exists: ${path.basename(realSource)}`);
 				}
 				if (srcStat.isDirectory()) {
-					await fs.promises.cp(resolved, dest, { recursive: true, errorOnExist: true });
+					await fs.promises.cp(realSource, dest, { recursive: true, errorOnExist: true });
 				} else {
-					await fs.promises.cp(resolved, dest, { errorOnExist: true });
+					await fs.promises.cp(realSource, dest, { errorOnExist: true });
 				}
 				return dest;
 			}),

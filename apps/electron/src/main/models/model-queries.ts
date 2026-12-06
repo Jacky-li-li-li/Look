@@ -9,6 +9,7 @@
 
 import type { CredentialStore } from "@earendil-works/pi-ai";
 import type { ModelRegistry } from "@earendil-works/pi-coding-agent";
+import { maskSecret } from "@look/shared/secret-mask";
 import { getCredentialApiKey, setCredentialApiKey } from "../security/secrets.js";
 import type { CustomProviderInput, CustomProvidersStore } from "../settings/custom-providers.js";
 
@@ -152,9 +153,15 @@ export function getProviderSettings(
 	const customConfigured = customList.filter((cp) => !!cp.apiKey).length;
 	const customTotalModels = customList.reduce((sum, cp) => sum + cp.models.length, 0);
 
+	// IPC-facing: never hand plaintext custom-provider keys to the renderer.
+	// Edit flows treat a masked value as "unchanged" (see settings-router update).
+	const customProvidersForIpc = customList.map((cp) =>
+		cp.apiKey ? { ...cp, apiKey: maskSecret(cp.apiKey) } : { ...cp },
+	);
+
 	return {
 		providers: filtered,
-		customProviders: customList,
+		customProviders: customProvidersForIpc,
 		customStats: {
 			configured: customConfigured,
 			totalModels: customTotalModels,
