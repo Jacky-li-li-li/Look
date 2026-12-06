@@ -9,6 +9,7 @@
 import fs, { existsSync } from "node:fs";
 import type { ProjectInfo } from "@look/shared/types";
 import type { ProjectService } from "../../projects/project-service.js";
+import { isSensitivePath } from "../../security/sensitive-paths.js";
 import type { ManagedSessionRegistry } from "../runtime/runtime-registry.js";
 import type { SessionCatalog } from "./session-catalog.js";
 
@@ -33,6 +34,11 @@ export class ProjectRuntimeService {
 			throw new Error(`Project path is not a directory: ${cwd}`);
 		}
 		const canonicalCwd = fs.realpathSync(cwd);
+		// Project roots become the file:write allowlist. Registering ~/.ssh (or
+		// LOOK_HOME) would re-expose those paths to the renderer.
+		if (isSensitivePath(canonicalCwd)) {
+			throw new Error("Project path is in a protected location");
+		}
 		const existing = this.deps.projectService.findByCwd(canonicalCwd);
 		if (existing) {
 			return { project: existing, isDuplicate: true };

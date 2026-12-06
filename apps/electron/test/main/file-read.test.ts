@@ -5,8 +5,9 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+	guardProjectPath,
 	isInsideAnyRoot,
 	readFileContent,
 	statPathKind,
@@ -197,5 +198,27 @@ describe("isInsideAnyRoot", () => {
 	it("handles sibling prefixes without false positives", () => {
 		// /Users/jacky/proj2 不能命中 root=/Users/jacky/proj
 		expect(isInsideAnyRoot("/Users/jacky/proj2/a.ts", ["/Users/jacky/proj"])).toBe(false);
+	});
+});
+
+describe("guardProjectPath sensitive boundary", () => {
+	let home: string;
+	let projectRoot: string;
+
+	beforeEach(() => {
+		home = fs.mkdtempSync(path.join(os.tmpdir(), "look-write-home-"));
+		projectRoot = path.join(home, ".ssh");
+		fs.mkdirSync(projectRoot);
+		vi.stubEnv("HOME", home);
+	});
+
+	afterEach(() => {
+		vi.unstubAllEnvs();
+		fs.rmSync(home, { recursive: true, force: true });
+	});
+
+	it("rejects writes under a sensitive project root (past two-step leak)", async () => {
+		const target = path.join(projectRoot, "authorized_keys");
+		await expect(guardProjectPath(target, "path", [projectRoot])).rejects.toThrow(/sensitive location/);
 	});
 });

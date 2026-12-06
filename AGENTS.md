@@ -99,6 +99,7 @@ Type: rule
 - Enforce the preload surface with TypeScript: `LookAPI` in shared contracts + `const api: LookAPI = {…}` in `apps/electron/src/main/preload.cts` + typed `register<…>` in invoke-context. Guard: `apps/electron/test/preload-contract.test.ts`.
 - Add IPC by editing types + preload + router. **Do not** introduce schema/codegen pipelines for IPC.
 - Prefer `IpcResult<T>` at the boundary; callers narrow explicitly.
+- Absolute-path IPC entry points (`file:read` / `file:write` / `attachment:import` / `project:create` / shared export) must call `isSensitivePath` (lexical + realpath). Enforced by `apps/electron/test/sensitive-path-entry-points.test.ts` plus behavioral regressions in attachment / project-runtime / file-read tests.
 
 ---
 
