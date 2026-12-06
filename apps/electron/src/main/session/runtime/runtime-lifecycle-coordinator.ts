@@ -101,6 +101,13 @@ enum RebindErrorAction {
  */
 export class RuntimeLifecycleCoordinator {
 	private readonly disposals = new Map<string, Promise<void>>();
+	/**
+	 * Sessions disposed while initialization was still in flight. After a
+	 * dispose wait times out the registry has no entry yet; without a
+	 * tombstone, a late bindRuntime would re-register a user-deleted session.
+	 * bindRuntime consumes the tombstone and tears the late runtime down.
+	 */
+	private readonly disposedDuringInitialization = new Set<string>();
 	private readonly creationTargets = new Map<string, { cwd: string; projectId: string }>();
 	/** Latest activation request wins for selection and renderer-facing broadcasts. */
 	private activationEpoch = 0;
@@ -362,6 +369,12 @@ export class RuntimeLifecycleCoordinator {
 		createdAt: number,
 	): Promise<ManagedRuntime> {
 		const session = runtime.session;
+		// Initialization finished after a timed-out dispose: fail here so
+		// discardFailedCreation tears the runtime down instead of registering
+		// a session the user already deleted.
+		if (this.disposedDuringInitialization.delete(session.sessionId)) {
+			throw new Error(`Session ${session.sessionId} was disposed while initializing`);
+		}
 		const existing = this.options.runtimeRegistry.get(session.sessionId);
 		if (existing) throw new Error(`Session ${session.sessionId} already has a live runtime`);
 		this.restoreSessionState(session);
@@ -570,8 +583,9 @@ export class RuntimeLifecycleCoordinator {
 
 	private async performDisposeRuntime(sessionId: string, abort: boolean): Promise<void> {
 		// 等待 in-flight 初始化必须有界：销毁（删除会话/关停）不该为挂死的
-		// 初始化永久等待。超时后处置当前已注册状态；迟到的初始化结果由
-		// bindRuntime 的冲突检测去重（后到者被 dispose）。
+		// 初始化永久等待。超时后处置当前已注册状态；若此时仍未注册，则留
+		// tombstone，由迟到的 bindRuntime 拆毁（见 disposedDuringInitialization）。
+		let initTimedOut = false;
 		try {
 			await withDeadline(
 				this.options.runtimeRegistry.awaitInitialization(sessionId),
@@ -579,10 +593,14 @@ export class RuntimeLifecycleCoordinator {
 				`Session ${sessionId} initialization did not settle within ${DISPOSE_AWAIT_TIMEOUT_MS / 1000}s before dispose`,
 			);
 		} catch {
+			initTimedOut = true;
 			console.error(`[Look] Timed out waiting for initialization before disposing session ${sessionId}`);
 		}
 		const managed = this.options.runtimeRegistry.get(sessionId);
-		if (!managed) return;
+		if (!managed) {
+			if (initTimedOut) this.disposedDuringInitialization.add(sessionId);
+			return;
+		}
 		const errors: unknown[] = [];
 		const attempt = (task: () => void) => {
 			try {
