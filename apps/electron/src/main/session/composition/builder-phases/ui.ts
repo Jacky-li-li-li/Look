@@ -141,7 +141,10 @@ export function buildUIPhase(b: CompositionBuilder): void {
 		host: {
 			ensureRuntime: (sessionId) => b.req(b.runtimeLifecycle, "runtimeLifecycle").ensureRuntime(sessionId),
 			emitSessionUpdated: (sessionId) => host.emitSessionUpdated(sessionId),
-			sessionExists: (sessionId) => b.req(b.sessionCatalog, "sessionCatalog").get(sessionId) !== undefined,
+			// Same existence check as SessionControl/Messaging: draft-period sessions
+			// live only in draftIndex / in-flight creation; catalog-only silently drops
+			// permission mode changes (e.g. scheduled-task "always").
+			sessionExists: (sessionId) => b.sessionExists(sessionId),
 		},
 		eventBus: b.req(b.eventBus, "eventBus"),
 		permissionService: b.req(b.permissionService, "permissionService"),
