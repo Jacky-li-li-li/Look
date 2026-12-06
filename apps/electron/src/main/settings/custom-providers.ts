@@ -16,7 +16,7 @@ import fs from "node:fs";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { decryptApiKey, encryptApiKey } from "../security/secrets.js";
-import { writeJsonFile } from "../utils/atomic-writer.js";
+import { backupCorruptFile, writeJsonFile } from "../utils/atomic-writer.js";
 
 // ProviderConfigInput is exported from the SDK's model-registry module but not
 // re-exported from the package entry point. Re-declare it here so callers can
@@ -84,6 +84,15 @@ export interface CustomProviderInput {
 
 interface PersistedProviders {
 	providers: CustomProviderInput[];
+}
+
+function isPersistedProviders(value: unknown): value is PersistedProviders {
+	return (
+		typeof value === "object" &&
+		value !== null &&
+		!Array.isArray(value) &&
+		Array.isArray((value as { providers?: unknown }).providers)
+	);
 }
 
 // ── Validation ──
@@ -161,13 +170,19 @@ export class CustomProvidersStore {
 		if (!fs.existsSync(this.filePath)) return;
 		let raw: PersistedProviders;
 		try {
-			raw = JSON.parse(fs.readFileSync(this.filePath, "utf8"));
+			const parsed: unknown = JSON.parse(fs.readFileSync(this.filePath, "utf8"));
+			// Parse success is not enough: `{}` or `{providers:"nope"}` must
+			// also be backed up, or the next add/update/remove destroys the only copy.
+			if (!isPersistedProviders(parsed)) {
+				throw new Error("unexpected custom-providers.json shape");
+			}
+			raw = parsed;
 		} catch (err) {
-			console.warn(`[Look] Failed to parse ${this.filePath}, skipping custom providers:`, err);
-			return;
-		}
-		if (!raw.providers || !Array.isArray(raw.providers)) {
-			console.warn(`[Look] ${this.filePath} missing "providers" array, skipping`);
+			const backupPath = backupCorruptFile(this.filePath);
+			console.warn(
+				`[Look] Failed to parse ${this.filePath}${backupPath ? ` (backup: ${backupPath})` : ""}, skipping custom providers:`,
+				err,
+			);
 			return;
 		}
 		let loaded = 0;
@@ -191,13 +206,21 @@ export class CustomProvidersStore {
 	list(): CustomProviderInput[] {
 		if (!fs.existsSync(this.filePath)) return [];
 		try {
-			const raw = JSON.parse(fs.readFileSync(this.filePath, "utf8")) as PersistedProviders;
-			const providers = raw.providers ?? [];
+			const parsed: unknown = JSON.parse(fs.readFileSync(this.filePath, "utf8"));
+			if (!isPersistedProviders(parsed)) {
+				throw new Error("unexpected custom-providers.json shape");
+			}
+			const providers = parsed.providers;
 			for (const p of providers) {
 				if (p.apiKey) p.apiKey = decryptApiKey(p.apiKey);
 			}
 			return providers;
-		} catch {
+		} catch (err) {
+			const backupPath = backupCorruptFile(this.filePath);
+			console.warn(
+				`[Look] Failed to parse ${this.filePath}${backupPath ? ` (backup: ${backupPath})` : ""}, returning empty providers:`,
+				err,
+			);
 			return [];
 		}
 	}

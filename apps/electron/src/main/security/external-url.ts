@@ -1,11 +1,3 @@
-// ============================================================
-// 外链打开策略
-//
-// - https：直接交给系统浏览器；
-// - http：明文链接可被中间人篡改，打开前需用户确认（向后兼容：仍可打开）；
-// - 其他协议（file:/javascript:/自定义 scheme 等）：一律拒绝。
-// ============================================================
-
 export type ExternalUrlDecision = "open" | "confirm" | "deny";
 
 export function classifyExternalUrl(raw: string): ExternalUrlDecision {
