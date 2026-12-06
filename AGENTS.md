@@ -53,7 +53,7 @@ Type: rule
 
 Type: rule
 
-- Build cwd-bound services by assembling them directly: `DefaultResourceLoader` + provider-registration flush + `createAgentSessionFromServices` (`apps/electron/src/main/session/runtime/runtime-factory.ts`). Do **not** use `createAgentSessionServices` — its per-call `modelRuntime.refresh()` joins any in-flight network catalog refresh (pi provider-level in-flight dedup) and stalls session init behind the network.
+- Build cwd-bound services by assembling them directly: `DefaultResourceLoader` + provider-registration flush + `createAgentSessionFromServices` (`apps/electron/src/main/session/runtime/runtime-factory.ts`). Do **not** use `createAgentSessionServices` — its per-call `modelRuntime.refresh()` joins any in-flight network catalog refresh (pi provider-level in-flight dedup) and stalls session init behind the network. Enforced by `apps/electron/test/create-agent-session-services-ban.test.ts`.
 - Call `AgentSession.bindExtensions` after **every** runtime creation or replacement (`apps/electron/src/main/session/runtime/runtime-lifecycle-coordinator.ts`).
 - **Do not** pass a `tools` allowlist into the ResourceLoader/services assembly when extension tools must stay available. (Agent definition **frontmatter** may still list `tools:` for SubAgent docs — that is serialization only, not the services call. See `apps/electron/src/main/extensions/subagent/agent-definition-serializer.ts` and the pi-runtime-alignment tests.)
 - Gate project resources with pi `ProjectTrustStore`, `SettingsManager.getDefaultProjectTrust`, and ResourceLoader’s `resolveProjectTrust` callback.
