@@ -59,6 +59,7 @@ Type: rule
 - Gate project resources with pi `ProjectTrustStore`, `SettingsManager.getDefaultProjectTrust`, and ResourceLoader’s `resolveProjectTrust` callback.
 - When the global policy is `ask`, the Electron host must **ask once** and persist in `ProjectTrustStore` — never silently trust project resources.
 - Skills load via pi `ResourceLoader` and run only as `/skill:name`. Do not invent a second invocation format.
+- **MCP discovery consent** → third-party IDE MCP configs stay discovered-but-disabled until the user enables them. One-shot upgrade grandfathering must not use `projects.json` existence (written on every boot); use `hadPriorUserData` / pre-boot candidate ctimes. Enforced by `apps/electron/test/mcp-discovery-consent.test.ts` + `test/main/mcp-prior-user-data.test.ts`.
 
 ---
 
