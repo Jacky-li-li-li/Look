@@ -39,6 +39,12 @@ interface PromptsFile {
 	activePromptId: string;
 	/** 项目级 prompt 配置：projectId → ProjectPromptData */
 	projectOverrides: Record<string, ProjectPromptData>;
+	/**
+	 * Set when prompts.json was rebuilt from a corrupt file. Persists across
+	 * process restarts so the next PromptStore must not overwrite a custom
+	 * SYSTEM.md with builtin-default. Cleared on an explicit user prompt change.
+	 */
+	rebuiltFromCorrupt?: boolean;
 }
 
 // ============================================================
@@ -130,6 +136,7 @@ export class PromptStore {
 		if (patch.content !== undefined) prompt.content = patch.content;
 		prompt.updatedAt = Date.now();
 
+		if (this.data.activePromptId === id) this.clearCorruptRebuildGuard();
 		this.save();
 		if (this.data.activePromptId === id) {
 			this.syncSystemFile();
@@ -161,6 +168,7 @@ export class PromptStore {
 
 		if (this.data.activePromptId === id) {
 			this.data.activePromptId = "builtin-default";
+			this.clearCorruptRebuildGuard();
 			this.syncSystemFile();
 		}
 
@@ -172,6 +180,7 @@ export class PromptStore {
 		const prompt = this.data.prompts.find((p) => p.id === id);
 		if (!prompt) return false;
 		this.data.activePromptId = id;
+		this.clearCorruptRebuildGuard();
 		this.save();
 		this.syncSystemFile();
 		return true;
@@ -425,7 +434,9 @@ export class PromptStore {
 			if (!parsed.projectOverrides || typeof parsed.projectOverrides !== "object") {
 				parsed.projectOverrides = {};
 			}
-			return parsed as PromptsFile;
+			const file = parsed as PromptsFile;
+			if (file.rebuiltFromCorrupt) this.loadedFromCorruptFile = true;
+			return file;
 		} catch (err) {
 			// Backup first. Otherwise ensureBuiltin() would overwrite custom prompts forever.
 			const backupPath = backupCorruptFile(this.filePath);
@@ -434,8 +445,14 @@ export class PromptStore {
 				`[Look] prompts.json is corrupt${backupPath ? ` (backup: ${backupPath})` : ""}; rebuilding defaults:`,
 				err,
 			);
-			return empty;
+			return { ...empty, rebuiltFromCorrupt: true };
 		}
+	}
+
+	/** Drop the cross-restart guard after the user explicitly changes the active prompt. */
+	private clearCorruptRebuildGuard(): void {
+		this.loadedFromCorruptFile = false;
+		if (this.data.rebuiltFromCorrupt) delete this.data.rebuiltFromCorrupt;
 	}
 
 	/**
