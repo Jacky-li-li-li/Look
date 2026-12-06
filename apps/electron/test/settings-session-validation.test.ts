@@ -95,7 +95,8 @@ describe("Settings session/project reference validation", () => {
 	});
 
 	it("keeps only references that match live runtimes", async () => {
-		const projectDir = mkdtempSync(join(lookDir, "project-"));
+		// Project roots must sit outside LOOK_HOME — createProject rejects sensitive paths.
+		const projectDir = mkdtempSync(join(tmpdir(), "look-settings-validation-project-"));
 		mkdirSync(projectDir, { recursive: true });
 		const { project } = await manager.createProject(projectDir, "test-project");
 
@@ -106,8 +107,12 @@ describe("Settings session/project reference validation", () => {
 			openedSessionIds: ["stale-session", "live-session"],
 		});
 
-		const settings = manager.getGeneralSettings();
-		expect(settings.lastActiveSessionId).toBe("");
-		expect(settings.openedSessionIds).toEqual(["live-session"]);
+		try {
+			const settings = manager.getGeneralSettings();
+			expect(settings.lastActiveSessionId).toBe("");
+			expect(settings.openedSessionIds).toEqual(["live-session"]);
+		} finally {
+			rmSync(projectDir, { recursive: true, force: true });
+		}
 	});
 });
