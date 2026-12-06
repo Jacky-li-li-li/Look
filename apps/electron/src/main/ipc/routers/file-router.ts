@@ -45,7 +45,7 @@ async function guardAnyPath(rawPath: unknown, label: string): Promise<string> {
  * 写入路径守卫:必须在至少一个项目根内(含共享区),symlink 逃逸同样拒绝。
  * file:write 保持严格限制 —— 项目外文件不可写。
  */
-async function guardProjectPath(rawPath: unknown, label: string, projectRoots: string[]): Promise<string> {
+export async function guardProjectPath(rawPath: unknown, label: string, projectRoots: string[]): Promise<string> {
 	const resolved = guardPath(rawPath, label);
 	const roots = projectRoots.filter((root) => typeof root === "string" && root.length > 0);
 	if (roots.length === 0) {
@@ -54,10 +54,15 @@ async function guardProjectPath(rawPath: unknown, label: string, projectRoots: s
 	if (!isInsideAnyRoot(resolved, roots)) {
 		throw new Error(`Path denied for ${label}: outside allowed project directories`);
 	}
-	// Reject symlinks that escape the allowed roots.
+	// A project root may itself be sensitive (e.g. user registered ~/.ssh).
+	// file:write must share file:read's sensitive boundary.
+	if (isSensitivePath(resolved)) {
+		throw new Error(`Path denied for ${label}: sensitive location`);
+	}
+	// Reject symlinks that escape the allowed roots or land in a sensitive area.
 	try {
 		const real = await fs.promises.realpath(resolved);
-		if (!isInsideAnyRoot(real, roots)) {
+		if (!isInsideAnyRoot(real, roots) || isSensitivePath(real)) {
 			throw new Error(`Path denied for ${label}: symlink escapes allowed project directories`);
 		}
 	} catch (error) {
