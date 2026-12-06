@@ -20,6 +20,32 @@ export interface ChangelogEntry {
 
 export const CHANGELOG: ChangelogEntry[] = [
 	{
+		version: "2.7.2",
+		date: "2026-12-06",
+		items: [
+			{
+				zh: "运行时升级到 pi 1.4.0，默认引擎不变，仍不可切换",
+				en: "Runtime upgraded to pi 1.4.0; the default engine is unchanged and still not switchable",
+				ja: "ランタイムを pi 1.4.0 に更新しました。既定エンジンは従来どおりで、切り替えはできません",
+			},
+			{
+				zh: "路径与导入更安全：敏感目录不会被拷进共享区；同时只运行一个应用实例",
+				en: "Safer paths and imports: sensitive directories are not copied into the shared area; only one app instance runs at a time",
+				ja: "パスとインポートをより安全に：機微なディレクトリは共有領域にコピーされません。同時に起動できるアプリは 1 つのインスタンスだけです",
+			},
+			{
+				zh: "本地配置更稳妥：设置、密钥、MCP、即时通讯等文件损坏时会先备份再回退，避免直接覆盖",
+				en: "Safer local config: if Settings, secrets, MCP, or IM files are corrupt, they are backed up before falling back, instead of being overwritten in place",
+				ja: "ローカル設定をより安全に：設定、秘密情報、MCP、IM などのファイルが破損している場合は、直接上書きせず、バックアップしてからフォールバックします",
+			},
+			{
+				zh: "稳定性：初始化过程中被关闭的会话会正确回收；更改权限模式时会正确识别草稿会话",
+				en: "Stability: sessions closed during startup are disposed cleanly; permission mode changes correctly recognize draft sessions",
+				ja: "安定性：初期化中に閉じられたセッションは正しく回収されます。権限モードの変更時に下書きセッションを正しく認識します",
+			},
+		],
+	},
+	{
 		version: "2.7.1",
 		date: "2026-10-13",
 		items: [
