@@ -4,25 +4,35 @@ The user starts a fresh chat session for the current project from the sidebar.
 
 ## Sub-features
 
-- `session-new` creates a new session via the control named `New session`.
+- `session-new` creates a new session via `Create first session` (empty project) or `New session`.
 
 ## How to get to it (user POV)
 
-- Choose **New session** on the project header (or the sidebar new-session control when a project is selected).
+- On an empty project, choose **Create first session**.
+- Or choose **New session** on the project header / toolbar.
 
 ## Driving it with control-look
 
 Preconditions:
 
-- Shell chrome journey passes.
-- At least one project exists under LOOK_HOME **or** the empty-state still exposes `New session`. If the control is missing, fail this journey and record the unmet precondition — do not invent a project via test-only APIs unless a future map entry documents that as a user path.
+- Shell chrome / `wait-ready` passes.
+- Disposable LOOK_HOME from this run (default workspace is created on first launch).
 
-- **Baseline AX.** Dump `evidence/new-session/ax-before.json`.
-- **Create session.** Run `node .cursor/skills/verify-look/scripts/control-look.mjs click-aria --name "New session"`.
-- **Confirm.** Dump `ax-after.json` and screenshot; session list / top bar reflects a new session. Optionally list `LOOK_HOME` session files for a side-effect proof.
-- **Proof.** Retain artifacts after cleanup.
+One-shot proof (preferred):
+
+```bash
+node .cursor/skills/verify-look/scripts/control-look.mjs prove new-session
+```
+
+Manual steps:
+
+- **Baseline.** Read `LOOK_HOME/session-drafts.json` entry count; dump `ax-before` / screenshot.
+- **Create.** `click-aria --name "Create first session"` if present, else `--name "New session"`.
+- **Confirm.** Draft count increases **and** the chat UI shows `Send` / `chat input` / `New chat`. (A `.jsonl` appears only after the first persisted message — drafts are the immediate side effect.)
+- **Proof.** `evidence/new-session/proof.json` with `ok: true` survives `cleanup`.
 
 ## Gotchas
 
-- Empty LOOK_HOME may require creating a project first (user path TBD in a later feature file). Until that exists, report skip with the missing precondition rather than seeding via vitest helpers.
-- Multiple `New session` nodes can exist; `click-aria` clicks the first AX match — prefer the visible project-header control once projects exist.
+- Multiple `New session` nodes can exist; prefer `Create first session` on empty LOOK_HOME.
+- If a prior `prove open-settings` left Settings open in the same run, `prove new-session` tries Back first.
+- Do not seed sessions via vitest helpers for this journey.

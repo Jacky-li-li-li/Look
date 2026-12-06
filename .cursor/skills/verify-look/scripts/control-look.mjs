@@ -13,6 +13,7 @@ import {
 	openSync,
 	closeSync,
 	realpathSync,
+	readdirSync,
 } from "node:fs";
 import { join, resolve, dirname, basename, sep } from "node:path";
 import { homedir } from "node:os";
@@ -38,7 +39,11 @@ function usage() {
   control-look ax-tree [--path <file>]
   control-look screenshot [--path <file>]
   control-look click-aria --name <accessibleName>
+  control-look fill-aria --name <accessibleName> --text <text>
   control-look wait-ready [--name <accessibleName>] [--timeout ms]
+  control-look assert-ax --any-of <name>[,name...]
+  control-look prove <open-settings|new-session|first-message|first-message-deepseek|all> [--timeout ms]
+  control-look launch ... [--with-mock-llm | --with-deepseek]
   control-look cleanup [--force]
 `);
 }
@@ -216,6 +221,230 @@ function axName(node) {
 	return "";
 }
 
+/** CSS text-transform:uppercase can make AX names differ only by case. */
+export function axNamesEqual(a, b) {
+	return String(a).localeCompare(String(b), undefined, { sensitivity: "accent" }) === 0;
+}
+
+export function axTreeNames(tree) {
+	return (tree.nodes || []).map((n) => axName(n)).filter(Boolean);
+}
+
+export function axTreeHasAnyName(tree, candidates) {
+	const names = axTreeNames(tree);
+	return candidates.some((want) => names.some((got) => axNamesEqual(got, want)));
+}
+
+
+function readSessionDraftCount(lookHome) {
+	const path = join(lookHome, "session-drafts.json");
+	if (!existsSync(path)) return { count: 0, entries: [] };
+	try {
+		const data = JSON.parse(readFileSync(path, "utf8"));
+		const entries = Array.isArray(data?.entries) ? data.entries : [];
+		return { count: entries.length, entries };
+	} catch {
+		return { count: 0, entries: [], corrupt: true };
+	}
+}
+
+function countSessionJsonl(lookHome) {
+	// Walk LOOK_HOME once (covers workspaces/ and projects/); dedupe paths.
+	const found = [];
+	const seen = new Set();
+	const walk = (dir, depth = 0) => {
+		if (depth > 8 || !existsSync(dir)) return;
+		let entries;
+		try {
+			entries = readdirSync(dir, { withFileTypes: true });
+		} catch {
+			return;
+		}
+		for (const ent of entries) {
+			const full = join(dir, ent.name);
+			if (ent.isDirectory()) {
+				if (ent.name === "node_modules" || ent.name.startsWith(".")) continue;
+				walk(full, depth + 1);
+			} else if (ent.isFile() && ent.name.endsWith(".jsonl")) {
+				if (seen.has(full)) continue;
+				seen.add(full);
+				found.push(full);
+			}
+		}
+	};
+	walk(lookHome);
+	return found;
+}
+
+
+const MOCK_PROVIDER = "verify-mock";
+const MOCK_MODEL = "verify-1";
+const MOCK_SCRIPT = join(__dirname, "mock-openai-completions.mjs");
+
+export function seedMockLlmHome(lookHome, baseUrl) {
+	mkdirSync(lookHome, { recursive: true });
+	const providers = {
+		providers: [
+			{
+				name: MOCK_PROVIDER,
+				baseUrl,
+				api: "openai-completions",
+				apiKey: "sk-verify-fixture-not-a-real-key",
+				models: [
+					{
+						id: MOCK_MODEL,
+						name: "Verify Mock",
+						reasoning: false,
+						input: ["text"],
+						contextWindow: 128000,
+						maxTokens: 1024,
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+					},
+				],
+			},
+		],
+	};
+	writeFileSync(join(lookHome, "custom-providers.json"), JSON.stringify(providers, null, 2));
+	// SDK SettingsManager fields + nightly-style trust so project prompts do not block.
+	writeFileSync(
+		join(lookHome, "settings.json"),
+		JSON.stringify(
+			{
+				defaultProjectTrust: "always",
+				defaultProvider: MOCK_PROVIDER,
+				defaultModel: MOCK_MODEL,
+			},
+			null,
+			2,
+		),
+	);
+	return { provider: MOCK_PROVIDER, model: MOCK_MODEL, baseUrl };
+}
+
+
+const DEEPSEEK_PROVIDER = "deepseek";
+const DEEPSEEK_MODEL = "deepseek-flash";
+const DEEPSEEK_ENV = "DEEPSEEK_API_KEY";
+
+/** Presence check only — never returns or logs the key value. */
+export function requireDeepseekEnvKey() {
+	const v = process.env[DEEPSEEK_ENV];
+	if (typeof v !== "string" || v.trim().length === 0) {
+		throw new Error(`${DEEPSEEK_ENV} is unset or empty; refuse to invent credentials`);
+	}
+	return { envVar: DEEPSEEK_ENV, present: true, length: v.trim().length };
+}
+
+/** Seed LOOK_HOME defaults for built-in DeepSeek. Never writes the API key to disk. */
+export function seedDeepseekHome(lookHome) {
+	mkdirSync(lookHome, { recursive: true });
+	writeFileSync(
+		join(lookHome, "settings.json"),
+		JSON.stringify(
+			{
+				defaultProjectTrust: "always",
+				defaultProvider: DEEPSEEK_PROVIDER,
+				defaultModel: DEEPSEEK_MODEL,
+			},
+			null,
+			2,
+		),
+	);
+	// Leave auth.json absent/empty so the built-in provider uses DEEPSEEK_API_KEY from env.
+	return { provider: DEEPSEEK_PROVIDER, model: DEEPSEEK_MODEL, envVar: DEEPSEEK_ENV, keyOnDisk: false };
+}
+
+/** Redact any accidental key material before writing evidence files. */
+function redactSecrets(text) {
+	let out = String(text ?? "");
+	const key = process.env[DEEPSEEK_ENV];
+	if (typeof key === "string" && key.length > 0) {
+		out = out.split(key).join("[REDACTED_DEEPSEEK_API_KEY]");
+	}
+	return out;
+}
+
+function summarizeSessionJsonl(raw) {
+	const roles = [];
+	let assistantExcerpt = null;
+	let provider = null;
+	let model = null;
+	let userSeen = false;
+	let assistantSeen = false;
+	for (const line of String(raw).split("\n")) {
+		if (!line.trim()) continue;
+		let obj;
+		try {
+			obj = JSON.parse(line);
+		} catch {
+			continue;
+		}
+		if (obj.type === "model_change") {
+			provider = obj.provider || provider;
+			model = obj.modelId || model;
+		}
+		if (obj.type === "message" && obj.message?.role) {
+			roles.push(obj.message.role);
+			if (obj.message.role === "user") userSeen = true;
+			if (obj.message.role === "assistant") {
+				assistantSeen = true;
+				provider = obj.message.provider || provider;
+				model = obj.message.model || model;
+				if (!assistantExcerpt) {
+					const parts = Array.isArray(obj.message.content) ? obj.message.content : [];
+					const text = parts
+						.filter((p) => p && p.type === "text" && typeof p.text === "string")
+						.map((p) => p.text)
+						.join("");
+					assistantExcerpt = text.slice(0, 120);
+				}
+			}
+		}
+	}
+	return {
+		roles,
+		userSeen,
+		assistantSeen,
+		provider,
+		model,
+		assistantExcerpt,
+		looksLikeMock: assistantExcerpt === "verify-look first-message ok",
+	};
+}
+
+
+async function startMockLlmServer(runRoot) {
+	const stateFile = join(runRoot, "mock-llm.json");
+	const child = spawn(process.execPath, [MOCK_SCRIPT, "--state-file", stateFile], {
+		cwd: REPO_ROOT,
+		stdio: ["ignore", "ignore", "ignore"],
+		detached: true,
+	});
+	child.unref();
+	const started = Date.now();
+	while (Date.now() - started < 10_000) {
+		if (existsSync(stateFile)) {
+			const info = JSON.parse(readFileSync(stateFile, "utf8"));
+			if (info.port) {
+				await waitHttp(`http://127.0.0.1:${info.port}/health`, { timeoutMs: 5_000 });
+				return { ...info, pid: child.pid, stateFile };
+			}
+		}
+		await sleep(50);
+	}
+	try {
+		process.kill(-child.pid, "SIGTERM");
+	} catch {
+		try {
+			process.kill(child.pid, "SIGTERM");
+		} catch {
+			/* */
+		}
+	}
+	throw new Error(`mock-openai-completions failed to write ${stateFile}`);
+}
+
+
 async function withCdpSession(port, fn) {
 	const pages = await listPages(port);
 	if (!pages.length) throw new Error("no CDP page targets (is Electron up?)");
@@ -278,8 +507,26 @@ async function cmdLaunch(args) {
 		throw new Error(`active run already exists at ${STATE_PATH}; run cleanup first`);
 	}
 
+	const withMockLlm = args.includes("--with-mock-llm");
+	const withDeepseek = args.includes("--with-deepseek");
+	if (withMockLlm && withDeepseek) {
+		throw new Error("launch: pass only one of --with-mock-llm or --with-deepseek");
+	}
+	let mockLlm = null;
+	let deepseek = null;
+	if (withMockLlm) {
+		mockLlm = await startMockLlmServer(paths.runRoot);
+		seedMockLlmHome(lookHome, mockLlm.baseUrl);
+	}
+	if (withDeepseek) {
+		const keyMeta = requireDeepseekEnvKey();
+		deepseek = { ...seedDeepseekHome(lookHome), keyPresent: keyMeta.present, keyLength: keyMeta.length };
+		// Key stays in process.env only; Electron/Vite inherit env. Never write auth.json.
+	}
+
 	const logFd = openSync(logPath, "a");
 	const pids = {};
+	if (mockLlm?.pid) pids.mockLlm = mockLlm.pid;
 	const state = {
 		runId,
 		lookHome,
@@ -292,6 +539,18 @@ async function cmdLaunch(args) {
 		repoRoot: REPO_ROOT,
 		logPath,
 		partial: true,
+		mockLlm: mockLlm
+			? { port: mockLlm.port, baseUrl: mockLlm.baseUrl, provider: MOCK_PROVIDER, model: MOCK_MODEL }
+			: null,
+		deepseek: deepseek
+			? {
+					provider: deepseek.provider,
+					model: deepseek.model,
+					envVar: deepseek.envVar,
+					keyOnDisk: false,
+					keyPresent: true,
+				}
+			: null,
 	};
 	// Persist early so a crashed/killed launch still leaves pids for cleanup.
 	saveState(state);
@@ -511,12 +770,13 @@ async function cmdClickAria(args) {
 		await send("DOM.enable");
 		await send("Runtime.enable");
 		const tree = await send("Accessibility.getFullAXTree");
-		const node = (tree.nodes || []).find((n) => axName(n) === name);
+		const matches = (tree.nodes || []).filter((n) => axNamesEqual(axName(n), name) && n.backendDOMNodeId);
+		const preferredRoles = new Set(["button", "link", "tab", "menuitem"]);
+		const node =
+			matches.find((n) => preferredRoles.has(String(n.role?.value || n.role || "").toLowerCase())) ||
+			matches[0];
 		if (!node) {
-			const sample = (tree.nodes || [])
-				.map((n) => axName(n))
-				.filter(Boolean)
-				.slice(0, 40);
+			const sample = axTreeNames(tree).slice(0, 40);
 			throw new Error(`no AX node named ${JSON.stringify(name)}; sample names: ${JSON.stringify(sample)}`);
 		}
 		const backendId = node.backendDOMNodeId;
@@ -524,14 +784,71 @@ async function cmdClickAria(args) {
 		const resolved = await send("DOM.resolveNode", { backendNodeId: backendId });
 		const objectId = resolved.object?.objectId;
 		if (!objectId) throw new Error("DOM.resolveNode returned no objectId");
+		// Nested label spans (e.g. CSS-uppercased "SETTINGS") are not the
+		// interactive control — walk to the closest button/link first.
 		await send("Runtime.callFunctionOn", {
 			objectId,
-			functionDeclaration: "function () { this.click(); }",
+			functionDeclaration: `function () {
+				const el = this.closest && (this.closest("button, [role=button], a, [role=link], [role=tab]") || this);
+				el.click();
+				return el.tagName || el.getAttribute("role") || "unknown";
+			}`,
+			returnByValue: true,
 		});
 		return { clicked: name, backendDOMNodeId: backendId };
 	});
 	console.log(JSON.stringify({ ok: true, ...result }, null, 2));
 }
+
+
+async function cmdFillAria(args) {
+	const state = loadState();
+	const name = argValue(args, "--name");
+	const text = argValue(args, "--text");
+	if (!name) throw new Error("fill-aria requires --name");
+	if (text === undefined) throw new Error("fill-aria requires --text");
+	const result = await withCdpSession(state.cdpPort, async ({ send }) => {
+		await send("Accessibility.enable");
+		await send("DOM.enable");
+		await send("Runtime.enable");
+		const tree = await send("Accessibility.getFullAXTree");
+		const matches = (tree.nodes || []).filter((n) => axNamesEqual(axName(n), name) && n.backendDOMNodeId);
+		const node = matches[0];
+		if (!node) {
+			throw new Error(`no AX node named ${JSON.stringify(name)}; sample=${JSON.stringify(axTreeNames(tree).slice(0, 40))}`);
+		}
+		const resolved = await send("DOM.resolveNode", { backendNodeId: node.backendDOMNodeId });
+		const objectId = resolved.object?.objectId;
+		if (!objectId) throw new Error("DOM.resolveNode returned no objectId");
+		await send("DOM.focus", { backendNodeId: node.backendDOMNodeId });
+		await send("Runtime.callFunctionOn", {
+			objectId,
+			functionDeclaration: `function (value) {
+				const el = this;
+				el.focus();
+				// contenteditable chat input listens for input events
+				if (el.isContentEditable) {
+					el.textContent = "";
+					el.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "deleteContentBackward" }));
+					el.textContent = value;
+					el.dispatchEvent(new InputEvent("input", { bubbles: true, data: value, inputType: "insertText" }));
+				} else if ("value" in el) {
+					el.value = value;
+					el.dispatchEvent(new Event("input", { bubbles: true }));
+				} else {
+					el.textContent = value;
+					el.dispatchEvent(new Event("input", { bubbles: true }));
+				}
+				return el.isContentEditable ? "contenteditable" : el.tagName;
+			}`,
+			arguments: [{ value: text }],
+			returnByValue: true,
+		});
+		return { filled: name, chars: text.length };
+	});
+	console.log(JSON.stringify({ ok: true, ...result }, null, 2));
+}
+
 
 async function cmdWaitReady(args) {
 	const state = loadState();
@@ -550,11 +867,11 @@ async function cmdWaitReady(args) {
 					returnByValue: true,
 				});
 				const tree = await send("Accessibility.getFullAXTree");
-				const names = (tree.nodes || []).map((n) => axName(n)).filter(Boolean);
+				const names = axTreeNames(tree);
 				return {
 					domReady: Boolean(ready.result?.value),
 					names,
-					hasTarget: names.includes(name),
+					hasTarget: names.some((got) => axNamesEqual(got, name)),
 					nodeCount: (tree.nodes || []).length,
 				};
 			});
@@ -570,6 +887,386 @@ async function cmdWaitReady(args) {
 	}
 	throw new Error(`wait-ready timeout for AX name ${JSON.stringify(name)}; last=${lastCount}`);
 }
+
+
+async function collectAx(state) {
+	return withCdpSession(state.cdpPort, async ({ send }) => {
+		await send("Accessibility.enable");
+		const tree = await send("Accessibility.getFullAXTree");
+		return { tree, names: axTreeNames(tree) };
+	});
+}
+
+async function captureScreenshot(state, outPath) {
+	const result = await withCdpSession(state.cdpPort, async ({ send }) => {
+		await send("Page.enable");
+		return send("Page.captureScreenshot", { format: "png" });
+	});
+	mkdirSync(join(outPath, ".."), { recursive: true });
+	writeFileSync(outPath, Buffer.from(result.data, "base64"));
+	return outPath;
+}
+
+async function cmdAssertAx(args) {
+	const state = loadState();
+	const raw = argValue(args, "--any-of");
+	if (!raw) throw new Error("assert-ax requires --any-of <name>[,name...]");
+	const candidates = raw.split(",").map((s) => s.trim()).filter(Boolean);
+	const { tree, names } = await collectAx(state);
+	const ok = axTreeHasAnyName(tree, candidates);
+	console.log(JSON.stringify({ ok, candidates, matched: names.filter((n) => candidates.some((c) => axNamesEqual(c, n))) }, null, 2));
+	if (!ok) {
+		throw new Error(`assert-ax failed; none of ${JSON.stringify(candidates)} in AX tree. sample=${JSON.stringify(names.slice(0, 40))}`);
+	}
+}
+
+async function waitForAxAny(state, candidates, timeoutMs) {
+	const start = Date.now();
+	let last = [];
+	while (Date.now() - start < timeoutMs) {
+		const { names } = await collectAx(state);
+		last = names;
+		if (candidates.some((want) => names.some((got) => axNamesEqual(got, want)))) {
+			return names;
+		}
+		await sleep(500);
+	}
+	throw new Error(`timeout waiting for AX any of ${JSON.stringify(candidates)}; sample=${JSON.stringify(last.slice(0, 40))}`);
+}
+
+async function proveOpenSettings(state, timeoutMs) {
+	const evidence = join(state.evidenceDir, "open-settings");
+	mkdirSync(evidence, { recursive: true });
+	await cmdWaitReady(["--name", "Sidebar navigation", "--timeout", String(timeoutMs)]);
+	const before = await collectAx(state);
+	writeFileSync(join(evidence, "ax-before.json"), JSON.stringify(before.tree, null, 2));
+	await captureScreenshot(state, join(evidence, "ui-before.png"));
+	// Footer button AX name is often "You SETTINGS" (avatar name + uppercased label).
+	let clicked = null;
+	for (const label of ["You SETTINGS", "Settings", "SETTINGS"]) {
+		try {
+			await cmdClickAria(["--name", label]);
+			clicked = label;
+			break;
+		} catch {
+			/* try next */
+		}
+	}
+	if (!clicked) throw new Error("open-settings: could not click Settings footer control");
+	const afterNames = await waitForAxAny(state, ["General", "Profile", "API Keys", "About"], timeoutMs);
+	const after = await collectAx(state);
+	writeFileSync(join(evidence, "ax-after.json"), JSON.stringify(after.tree, null, 2));
+	await captureScreenshot(state, join(evidence, "ui-after.png"));
+	const proof = {
+		feature: "open-settings",
+		ok: true,
+		clicked,
+		proofNames: afterNames.filter((n) => ["General", "Profile", "API Keys", "About"].some((c) => axNamesEqual(c, n))),
+		evidenceDir: evidence,
+	};
+	writeFileSync(join(evidence, "proof.json"), JSON.stringify(proof, null, 2));
+	return proof;
+}
+
+async function proveNewSession(state, timeoutMs) {
+	const evidence = join(state.evidenceDir, "new-session");
+	mkdirSync(evidence, { recursive: true });
+	await cmdWaitReady(["--name", "Sidebar navigation", "--timeout", String(timeoutMs)]);
+	// Leave settings if still open from a prior prove in the same run.
+	const pre = await collectAx(state);
+	if (pre.names.some((n) => axNamesEqual(n, "General") || axNamesEqual(n, "Profile"))) {
+		// Best-effort: click Back if present; otherwise proceed — Create first session may still be reachable.
+		try {
+			await cmdClickAria(["--name", "Back"]);
+			await sleep(500);
+		} catch {
+			/* ignore */
+		}
+	}
+	const beforeDrafts = readSessionDraftCount(state.lookHome);
+	const beforeFiles = countSessionJsonl(state.lookHome);
+	const before = await collectAx(state);
+	writeFileSync(join(evidence, "ax-before.json"), JSON.stringify(before.tree, null, 2));
+	await captureScreenshot(state, join(evidence, "ui-before.png"));
+
+	const clickOrder = ["Create first session", "New session"];
+	let clicked = null;
+	let lastErr = null;
+	for (const label of clickOrder) {
+		if (!before.names.some((n) => axNamesEqual(n, label))) continue;
+		try {
+			await cmdClickAria(["--name", label]);
+			clicked = label;
+			break;
+		} catch (err) {
+			lastErr = err;
+		}
+	}
+	if (!clicked) {
+		throw new Error(
+			`new-session: no clickable Create first session / New session in AX; lastErr=${lastErr}; sample=${JSON.stringify(before.names.slice(0, 40))}`,
+		);
+	}
+
+	const start = Date.now();
+	let afterDrafts = beforeDrafts;
+	let afterFiles = beforeFiles;
+	let afterNames = [];
+	while (Date.now() - start < timeoutMs) {
+		afterDrafts = readSessionDraftCount(state.lookHome);
+		afterFiles = countSessionJsonl(state.lookHome);
+		afterNames = (await collectAx(state)).names;
+		const draftGrew = afterDrafts.count > beforeDrafts.count;
+		const jsonlGrew = afterFiles.length > beforeFiles.length;
+		const uiReady =
+			afterNames.some((n) => axNamesEqual(n, "Send")) ||
+			afterNames.some((n) => axNamesEqual(n, "chat input")) ||
+			afterNames.some((n) => axNamesEqual(n, "New chat"));
+		if ((draftGrew || jsonlGrew) && uiReady) break;
+		await sleep(700);
+	}
+	afterDrafts = readSessionDraftCount(state.lookHome);
+	afterFiles = countSessionJsonl(state.lookHome);
+	const after = await collectAx(state);
+	writeFileSync(join(evidence, "ax-after.json"), JSON.stringify(after.tree, null, 2));
+	await captureScreenshot(state, join(evidence, "ui-after.png"));
+	const draftGrew = afterDrafts.count > beforeDrafts.count;
+	const jsonlGrew = afterFiles.length > beforeFiles.length;
+	const uiReady =
+		after.names.some((n) => axNamesEqual(n, "Send")) ||
+		after.names.some((n) => axNamesEqual(n, "chat input")) ||
+		after.names.some((n) => axNamesEqual(n, "New chat"));
+	const ok = (draftGrew || jsonlGrew) && uiReady;
+	const proof = {
+		feature: "new-session",
+		ok,
+		clicked,
+		draftsBefore: beforeDrafts.count,
+		draftsAfter: afterDrafts.count,
+		sessionJsonlBefore: beforeFiles.length,
+		sessionJsonlAfter: afterFiles.length,
+		uiReady,
+		note: "New sessions are draft rows in session-drafts.json until the first persisted message writes a .jsonl",
+		evidenceDir: evidence,
+	};
+	writeFileSync(join(evidence, "proof.json"), JSON.stringify(proof, null, 2));
+	if (!ok) {
+		throw new Error(
+			`new-session: expected draft/jsonl growth and chat UI after ${JSON.stringify(clicked)}; proof=${JSON.stringify(proof)}; sampleAX=${JSON.stringify(after.names.slice(0, 50))}`,
+		);
+	}
+	return proof;
+}
+
+
+async function driveFirstMessageUi(state, timeoutMs, { evidence, prompt }) {
+	await cmdWaitReady(["--name", "Sidebar navigation", "--timeout", String(timeoutMs)]);
+
+	const pre = await collectAx(state);
+	if (pre.names.some((n) => axNamesEqual(n, "General") || axNamesEqual(n, "Profile"))) {
+		try {
+			await cmdClickAria(["--name", "Back"]);
+			await sleep(400);
+		} catch {
+			/* */
+		}
+	}
+
+	const beforeFiles = countSessionJsonl(state.lookHome);
+	const before = await collectAx(state);
+	writeFileSync(join(evidence, "ax-before.json"), redactSecrets(JSON.stringify(before.tree, null, 2)));
+	await captureScreenshot(state, join(evidence, "ui-before.png"));
+
+	if (!before.names.some((n) => axNamesEqual(n, "chat input") || axNamesEqual(n, "Send"))) {
+		const clickOrder = ["Create first session", "New session"];
+		let clicked = null;
+		for (const label of clickOrder) {
+			if (!before.names.some((n) => axNamesEqual(n, label))) continue;
+			try {
+				await cmdClickAria(["--name", label]);
+				clicked = label;
+				break;
+			} catch {
+				/* */
+			}
+		}
+		if (!clicked) {
+			throw new Error(`first-message: no session entry point; sample=${JSON.stringify(before.names.slice(0, 40))}`);
+		}
+		await waitForAxAny(state, ["chat input", "Send"], timeoutMs);
+	}
+
+	await cmdFillAria(["--name", "chat input", "--text", prompt]);
+	await sleep(300);
+	await cmdClickAria(["--name", "Send"]);
+
+	const started = Date.now();
+	let afterFiles = beforeFiles;
+	let summary = null;
+	// Wait until a session .jsonl exists AND (when possible) contains an assistant
+	// message. Real providers create the file before the reply finishes.
+	while (Date.now() - started < timeoutMs) {
+		afterFiles = countSessionJsonl(state.lookHome);
+		if (afterFiles.length > beforeFiles.length) {
+			const raw = readFileSync(afterFiles[afterFiles.length - 1], "utf8");
+			summary = summarizeSessionJsonl(raw);
+			if (summary.assistantSeen) break;
+		}
+		await sleep(700);
+	}
+	afterFiles = countSessionJsonl(state.lookHome);
+	if (afterFiles.length > beforeFiles.length && !summary?.assistantSeen) {
+		summary = summarizeSessionJsonl(readFileSync(afterFiles[afterFiles.length - 1], "utf8"));
+	}
+	const after = await collectAx(state);
+	writeFileSync(join(evidence, "ax-after.json"), redactSecrets(JSON.stringify(after.tree, null, 2)));
+	await captureScreenshot(state, join(evidence, "ui-after.png"));
+
+	return { beforeFiles, afterFiles, after, summary };
+}
+
+async function proveFirstMessage(state, timeoutMs) {
+	if (!state.mockLlm?.baseUrl) {
+		throw new Error(
+			"first-message requires launch --with-mock-llm (documented offline fixture). No real API keys are invented.",
+		);
+	}
+	const evidence = join(state.evidenceDir, "first-message");
+	mkdirSync(evidence, { recursive: true });
+	const prompt = "verify-look first-message please reply briefly";
+	const { beforeFiles, afterFiles, after } = await driveFirstMessageUi(state, timeoutMs, { evidence, prompt });
+
+	const grew = afterFiles.length > beforeFiles.length;
+	const relative = afterFiles.map((f) => f.replace(state.lookHome + "/", ""));
+	let copied = null;
+	let summary = null;
+	if (grew) {
+		const src = afterFiles[afterFiles.length - 1];
+		const raw = redactSecrets(readFileSync(src, "utf8"));
+		writeFileSync(join(evidence, "session.jsonl"), raw);
+		copied = "session.jsonl";
+		summary = summarizeSessionJsonl(raw);
+	}
+	const proof = {
+		feature: "first-message",
+		ok: grew,
+		prompt,
+		mockLlm: state.mockLlm,
+		sessionJsonlBefore: beforeFiles.length,
+		sessionJsonlAfter: afterFiles.length,
+		sessionFilesAfter: relative,
+		copiedEvidence: copied,
+		sessionSummary: summary,
+		note: "Uses launch --with-mock-llm fixture (local OpenAI-compatible server + custom provider). Not a real user API key.",
+		evidenceDir: evidence,
+	};
+	writeFileSync(join(evidence, "proof.json"), JSON.stringify(proof, null, 2));
+	if (!grew) {
+		throw new Error(
+			`first-message: no .jsonl written under LOOK_HOME after Send; sampleAX=${JSON.stringify(after.names.slice(0, 50))}`,
+		);
+	}
+	return proof;
+}
+
+async function proveFirstMessageDeepseek(state, timeoutMs) {
+	if (!state.deepseek?.provider) {
+		throw new Error("first-message-deepseek requires launch --with-deepseek");
+	}
+	// Re-check presence only; never log the value.
+	requireDeepseekEnvKey();
+
+	const evidence = join(state.evidenceDir, "first-message-deepseek");
+	mkdirSync(evidence, { recursive: true });
+	const prompt = "Reply with exactly: deepseek-verify-ok";
+	const { beforeFiles, afterFiles, after } = await driveFirstMessageUi(state, timeoutMs, { evidence, prompt });
+
+	const grew = afterFiles.length > beforeFiles.length;
+	const relative = afterFiles.map((f) => f.replace(state.lookHome + "/", ""));
+	let copied = null;
+	let summary = null;
+	let failureClass = null;
+	if (grew) {
+		const src = afterFiles[afterFiles.length - 1];
+		const raw = redactSecrets(readFileSync(src, "utf8"));
+		writeFileSync(join(evidence, "session.jsonl"), raw);
+		copied = "session.jsonl";
+		summary = summarizeSessionJsonl(raw);
+	} else {
+		failureClass = "no-session-jsonl";
+	}
+
+	const providerOk = summary?.provider === DEEPSEEK_PROVIDER;
+	const notMock = summary && !summary.looksLikeMock;
+	const ok = Boolean(grew && summary?.userSeen && summary?.assistantSeen && providerOk && notMock);
+
+	if (grew && summary && !summary.assistantSeen) failureClass = failureClass || "no-assistant-message";
+	if (grew && summary && !summary.userSeen) failureClass = failureClass || "no-user-message";
+	if (grew && summary && !providerOk) failureClass = failureClass || "provider-not-deepseek";
+	if (grew && summary?.looksLikeMock) failureClass = failureClass || "mock-reply-detected";
+
+	const proof = {
+		feature: "first-message-deepseek",
+		ok,
+		prompt,
+		deepseek: state.deepseek,
+		sessionJsonlBefore: beforeFiles.length,
+		sessionJsonlAfter: afterFiles.length,
+		sessionFilesAfter: relative,
+		copiedEvidence: copied,
+		sessionSummary: summary
+			? {
+					roles: summary.roles,
+					userSeen: summary.userSeen,
+					assistantSeen: summary.assistantSeen,
+					provider: summary.provider,
+					model: summary.model,
+					assistantExcerpt: summary.assistantExcerpt,
+				}
+			: null,
+		failureClass,
+		note: "Built-in deepseek provider; DEEPSEEK_API_KEY via env into disposable LOOK_HOME (key never written to disk or evidence).",
+		evidenceDir: evidence,
+	};
+	writeFileSync(join(evidence, "proof.json"), redactSecrets(JSON.stringify(proof, null, 2)));
+	if (!ok) {
+		throw new Error(
+			redactSecrets(
+				`first-message-deepseek failed class=${failureClass || "unknown"}; sampleAX=${JSON.stringify(after.names.slice(0, 40))}`,
+			),
+		);
+	}
+	return proof;
+}
+
+
+async function cmdProve(args) {
+	const feature = args[0];
+	if (
+		!feature ||
+		!["open-settings", "new-session", "first-message", "first-message-deepseek", "all"].includes(feature)
+	) {
+		throw new Error("prove requires <open-settings|new-session|first-message|first-message-deepseek|all>");
+	}
+	const timeoutMs = Number(argValue(args, "--timeout") || 90_000);
+	const state = loadState();
+	const results = [];
+	if (feature === "open-settings" || feature === "all") {
+		results.push(await proveOpenSettings(state, timeoutMs));
+	}
+	if (feature === "new-session" || feature === "all") {
+		results.push(await proveNewSession(state, timeoutMs));
+	}
+	if (feature === "first-message" || feature === "all") {
+		results.push(await proveFirstMessage(state, timeoutMs));
+	}
+	// DeepSeek is opt-in (needs DEEPSEEK_API_KEY + network); not part of `all`.
+	if (feature === "first-message-deepseek") {
+		results.push(await proveFirstMessageDeepseek(state, Math.max(timeoutMs, 180_000)));
+	}
+	console.log(JSON.stringify({ ok: true, results }, null, 2));
+}
+
 
 async function cmdCleanup(args = []) {
 	const force = args.includes("--force");
@@ -621,7 +1318,10 @@ export async function main(argv = process.argv.slice(2)) {
 		"ax-tree": () => cmdAxTree(rest),
 		screenshot: () => cmdScreenshot(rest),
 		"click-aria": () => cmdClickAria(rest),
+		"fill-aria": () => cmdFillAria(rest),
 		"wait-ready": () => cmdWaitReady(rest),
+		"assert-ax": () => cmdAssertAx(rest),
+		prove: () => cmdProve(rest),
 		cleanup: () => cmdCleanup(rest),
 	};
 

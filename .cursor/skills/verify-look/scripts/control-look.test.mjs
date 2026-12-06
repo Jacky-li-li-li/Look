@@ -10,6 +10,8 @@ import {
 	mkdirSync,
 	rmSync,
 	symlinkSync,
+	readFileSync,
+	existsSync,
 } from "node:fs";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
@@ -24,6 +26,9 @@ import {
 	killTrackedPids,
 	isPidAlive,
 	runPathsFor,
+	seedMockLlmHome,
+	seedDeepseekHome,
+	requireDeepseekEnvKey,
 	RUN_ID_RE,
 } from "./control-look.mjs";
 
@@ -200,3 +205,72 @@ describe("runPathsFor", () => {
 	});
 });
 
+describe("seedMockLlmHome", () => {
+	it("writes custom-providers.json and settings.json for the offline fixture", () => {
+		const dir = mkdtempSync(join(tmpdir(), "control-look-mock-"));
+		const seeded = seedMockLlmHome(dir, "http://127.0.0.1:9/v1");
+		assert.equal(seeded.provider, "verify-mock");
+		assert.equal(seeded.model, "verify-1");
+		const providers = JSON.parse(readFileSync(join(dir, "custom-providers.json"), "utf8"));
+		assert.equal(providers.providers[0].name, "verify-mock");
+		assert.equal(providers.providers[0].api, "openai-completions");
+		assert.equal(providers.providers[0].baseUrl, "http://127.0.0.1:9/v1");
+		const settings = JSON.parse(readFileSync(join(dir, "settings.json"), "utf8"));
+		assert.equal(settings.defaultProvider, "verify-mock");
+		assert.equal(settings.defaultModel, "verify-1");
+		assert.equal(settings.defaultProjectTrust, "always");
+		rmSync(dir, { recursive: true, force: true });
+	});
+});
+
+describe("first-message / mock-llm source contracts", () => {
+	it("wires fill-aria, prove first-message, and --with-mock-llm before Chromium entry switches remain first", () => {
+		const src = readFileSync(join(__dirname, "control-look.mjs"), "utf8");
+		assert.match(src, /fill-aria/);
+		assert.match(src, /proveFirstMessage/);
+		assert.match(src, /--with-mock-llm/);
+		assert.match(src, /--with-deepseek/);
+		assert.match(src, /first-message-deepseek/);
+		assert.match(src, /mock-openai-completions\.mjs/);
+		const argsBlock = src.slice(src.indexOf("const electronArgs"), src.indexOf("const electron = spawn"));
+		const shmIdx = argsBlock.indexOf("disable-dev-shm-usage");
+		const mainIdx = argsBlock.indexOf("mainEntry");
+		assert.ok(shmIdx !== -1 && mainIdx !== -1 && shmIdx < mainIdx);
+	});
+
+	it("ships the mock OpenAI completions fixture script", () => {
+		assert.equal(existsSync(join(__dirname, "mock-openai-completions.mjs")), true);
+	});
+});
+
+describe("seedDeepseekHome / requireDeepseekEnvKey", () => {
+	it("seeds settings without writing auth.json or the key", () => {
+		const dir = mkdtempSync(join(tmpdir(), "control-look-deepseek-"));
+		const seeded = seedDeepseekHome(dir);
+		assert.equal(seeded.provider, "deepseek");
+		assert.equal(seeded.model, "deepseek-flash");
+		assert.equal(seeded.keyOnDisk, false);
+		const settings = JSON.parse(readFileSync(join(dir, "settings.json"), "utf8"));
+		assert.equal(settings.defaultProvider, "deepseek");
+		assert.equal(settings.defaultModel, "deepseek-flash");
+		assert.equal(existsSync(join(dir, "auth.json")), false);
+		rmSync(dir, { recursive: true, force: true });
+	});
+
+	it("requireDeepseekEnvKey checks presence only", () => {
+		const prev = process.env.DEEPSEEK_API_KEY;
+		try {
+			delete process.env.DEEPSEEK_API_KEY;
+			assert.throws(() => requireDeepseekEnvKey(), /DEEPSEEK_API_KEY/);
+			process.env.DEEPSEEK_API_KEY = "x".repeat(8);
+			const meta = requireDeepseekEnvKey();
+			assert.equal(meta.present, true);
+			assert.equal(meta.length, 8);
+			assert.equal(meta.envVar, "DEEPSEEK_API_KEY");
+			assert.equal(JSON.stringify(meta).includes("xxxxxxxx"), false);
+		} finally {
+			if (prev === undefined) delete process.env.DEEPSEEK_API_KEY;
+			else process.env.DEEPSEEK_API_KEY = prev;
+		}
+	});
+});
