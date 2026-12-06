@@ -2,8 +2,9 @@
 // Electron Main Process Entry Point
 // ============================================================
 
-import { app, protocol } from "electron";
+import { app, BrowserWindow, protocol } from "electron";
 import { resolveDevLookHome } from "./system/dev-look-home.js";
+import { focusExistingLookWindow, shouldQuitAsSecondaryInstance } from "./system/single-instance.js";
 import { applyTranscribeLibraryOverride } from "./system/transcribe-library.js";
 
 // OAuth (Supabase GitHub/Google) redirects to look://auth/callback. Mark the
@@ -48,14 +49,25 @@ if (devLookHome) process.env.LOOK_HOME = devLookHome;
 // 必须在首次转写调用前设置（transcribe-cpp 懒加载），这里在启动早期执行。
 applyTranscribeLibraryOverride();
 
-// Dynamic import ensures LOOK_HOME is set before look-storage evaluates.
-// NOTE: Do NOT use a top-level `await` here. In Electron 42 + ESM main-process
-// entry, awaiting `application.start()` at the module top level deadlocks
-// `app.whenReady()` (the module evaluation is suspended before the ready event
-// can be delivered). Run startup asynchronously instead.
-void import("./application.js").then(({ Application }) => {
-	const application = new Application();
-	void application.start().catch((error) => {
-		console.error("[Look] Fatal: Application start failed", error);
+// Single-instance lock before any window or LOOK_HOME state write. Two
+// instances sharing LOOK_HOME overwrite projects.json / ui-settings.json,
+// and look:// OAuth callbacks only reach one process.
+if (shouldQuitAsSecondaryInstance(app.requestSingleInstanceLock())) {
+	app.quit();
+} else {
+	app.on("second-instance", () => {
+		focusExistingLookWindow(BrowserWindow.getAllWindows());
 	});
-});
+
+	// Dynamic import ensures LOOK_HOME is set before look-storage evaluates.
+	// NOTE: Do NOT use a top-level `await` here. In Electron 42 + ESM main-process
+	// entry, awaiting `application.start()` at the module top level deadlocks
+	// `app.whenReady()` (the module evaluation is suspended before the ready event
+	// can be delivered). Run startup asynchronously instead.
+	void import("./application.js").then(({ Application }) => {
+		const application = new Application();
+		void application.start().catch((error) => {
+			console.error("[Look] Fatal: Application start failed", error);
+		});
+	});
+}

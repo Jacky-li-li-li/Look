@@ -67,6 +67,7 @@ Type: rule
 Type: rule
 
 - All Look user data lives under `$LOOK_HOME` (default `~/.look`). Do not write Look-managed state into `<cwd>/.pi/`.
+- **Single instance per LOOK_HOME** → `apps/electron/src/main/index.ts` must call `requestSingleInstanceLock` before starting `Application`; the secondary process quits and the primary focuses its window (`system/single-instance.ts`). Enforced by `apps/electron/test/single-instance-entry.test.ts` + `test/main/single-instance.test.ts`.
 - Unpacked **dev** switches to `~/.look-dev/` via `resolveDevLookHome` unless `LOOK_HOME` is already set. Explicit `LOOK_HOME` always wins.
 - `look-storage.ts` caches `LOOK_DIR` at **module load**. Set `LOOK_HOME` before that module is first imported (main entry dynamic-imports `Application` for this reason).
 
