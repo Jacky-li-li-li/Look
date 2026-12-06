@@ -7,7 +7,7 @@ import { safeStorage } from "electron";
 import fs from "fs";
 import path from "path";
 import { notePlaintextFallback } from "../security/secret-storage-status.js";
-import { writeJsonFile } from "../utils/atomic-writer.js";
+import { backupCorruptFile, writeJsonFile } from "../utils/atomic-writer.js";
 
 export type ImProvider = "feishu";
 
@@ -35,22 +35,34 @@ export function getBindingsFilePath(): string {
 	return BINDINGS_FILE;
 }
 
-export function loadBindings(): ChatBinding[] {
-	if (!fs.existsSync(BINDINGS_FILE)) {
+function loadJsonArrayFile<T>(filePath: string, label: string): T[] {
+	if (!fs.existsSync(filePath)) {
+		return [];
+	}
+	let raw: string;
+	try {
+		raw = fs.readFileSync(filePath, "utf8");
+	} catch (err) {
+		console.warn(`[IMStorage] Failed to read ${label}:`, err);
 		return [];
 	}
 	try {
-		const raw = fs.readFileSync(BINDINGS_FILE, "utf8");
 		const parsed = JSON.parse(raw);
 		if (!Array.isArray(parsed)) {
-			console.warn("[IMStorage] im-bindings.json is not an array, resetting");
+			const backupPath = backupCorruptFile(filePath);
+			console.warn(`[IMStorage] ${label} is not an array${backupPath ? ` (backup: ${backupPath})` : ""}, resetting`);
 			return [];
 		}
-		return parsed as ChatBinding[];
+		return parsed as T[];
 	} catch (err) {
-		console.warn("[IMStorage] Failed to load bindings:", err);
+		const backupPath = backupCorruptFile(filePath);
+		console.warn(`[IMStorage] Failed to parse ${label}${backupPath ? ` (backup: ${backupPath})` : ""}:`, err);
 		return [];
 	}
+}
+
+export function loadBindings(): ChatBinding[] {
+	return loadJsonArrayFile<ChatBinding>(BINDINGS_FILE, "im-bindings.json");
 }
 
 export function saveBindings(bindings: ChatBinding[]): void {
@@ -78,21 +90,7 @@ export function getChannelsFilePath(): string {
 }
 
 export function loadChannels(): ImChannelConfig[] {
-	if (!fs.existsSync(CHANNELS_FILE)) {
-		return [];
-	}
-	try {
-		const raw = fs.readFileSync(CHANNELS_FILE, "utf8");
-		const parsed = JSON.parse(raw) as ImChannelConfig[];
-		if (!Array.isArray(parsed)) {
-			console.warn("[IMStorage] im-channels.json is not an array, resetting");
-			return [];
-		}
-		return parsed;
-	} catch (err) {
-		console.warn("[IMStorage] Failed to load channels:", err);
-		return [];
-	}
+	return loadJsonArrayFile<ImChannelConfig>(CHANNELS_FILE, "im-channels.json");
 }
 
 export function saveChannels(channels: ImChannelConfig[]): void {
