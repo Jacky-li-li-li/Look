@@ -2,7 +2,7 @@
 // IM channel persistence tests
 // ============================================================
 
-import { existsSync, rmSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -27,21 +27,36 @@ vi.mock("@look/shared/look-storage", () => ({
 	getLookDir: () => mocks.lookDir,
 }));
 
-import { decryptSecret, encryptSecret, loadChannels, saveChannels } from "../../src/main/im/im-storage.js";
+import {
+	decryptSecret,
+	encryptSecret,
+	loadBindings,
+	loadChannels,
+	saveChannels,
+} from "../../src/main/im/im-storage.js";
 
 describe("im-storage", () => {
 	const channelsPath = join(mocks.lookDir, "im-channels.json");
 
-	beforeEach(() => {
-		if (existsSync(channelsPath)) {
-			rmSync(channelsPath);
+	function cleanLookDir() {
+		for (const name of readdirSync(mocks.lookDir)) {
+			if (
+				name === "im-channels.json" ||
+				name === "im-bindings.json" ||
+				name.startsWith("im-channels.json.corrupt-") ||
+				name.startsWith("im-bindings.json.corrupt-")
+			) {
+				rmSync(join(mocks.lookDir, name), { force: true });
+			}
 		}
+	}
+
+	beforeEach(() => {
+		cleanLookDir();
 	});
 
 	afterEach(() => {
-		if (existsSync(channelsPath)) {
-			rmSync(channelsPath);
-		}
+		cleanLookDir();
 	});
 
 	it("returns an empty array when channels file does not exist", () => {
@@ -90,5 +105,36 @@ describe("im-storage", () => {
 			createdAt: 0,
 		};
 		expect(decryptSecret(channel)).toBe(secret);
+	});
+
+	it("backs up corrupt im-channels.json before falling back (past silent overwrite)", () => {
+		const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+		writeFileSync(channelsPath, "{not-json", "utf8");
+		expect(loadChannels()).toEqual([]);
+		const backups = readdirSync(mocks.lookDir).filter((name) => name.startsWith("im-channels.json.corrupt-"));
+		expect(backups).toHaveLength(1);
+		expect(readFileSync(join(mocks.lookDir, backups[0]!), "utf8")).toBe("{not-json");
+		expect(existsSync(channelsPath)).toBe(false);
+		warnSpy.mockRestore();
+	});
+
+	it("backs up non-array im-channels.json before resetting", () => {
+		const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+		writeFileSync(channelsPath, '{"not":"array"}', "utf8");
+		expect(loadChannels()).toEqual([]);
+		const backups = readdirSync(mocks.lookDir).filter((name) => name.startsWith("im-channels.json.corrupt-"));
+		expect(backups).toHaveLength(1);
+		warnSpy.mockRestore();
+	});
+
+	it("backs up corrupt im-bindings.json before falling back", () => {
+		const bindingsPath = join(mocks.lookDir, "im-bindings.json");
+		const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+		writeFileSync(bindingsPath, "[[[", "utf8");
+		expect(loadBindings()).toEqual([]);
+		const backups = readdirSync(mocks.lookDir).filter((name) => name.startsWith("im-bindings.json.corrupt-"));
+		expect(backups).toHaveLength(1);
+		expect(readFileSync(join(mocks.lookDir, backups[0]!), "utf8")).toBe("[[[");
+		warnSpy.mockRestore();
 	});
 });
