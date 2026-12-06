@@ -24,6 +24,15 @@ import { DEFAULT_PROJECT_ID, type ProjectInfo } from "@look/shared/types";
 import { v4 as uuidv4 } from "uuid";
 import { backupCorruptFile, writeJsonFile } from "../utils/atomic-writer.js";
 
+function isProjectsIndex(value: unknown): value is { projects: ProjectInfo[] } {
+	return (
+		typeof value === "object" &&
+		value !== null &&
+		!Array.isArray(value) &&
+		Array.isArray((value as { projects?: unknown }).projects)
+	);
+}
+
 export class ProjectService {
 	private readonly projects = new Map<string, ProjectInfo>();
 	private readonly projectsIndexPath: string;
@@ -61,17 +70,23 @@ export class ProjectService {
 				() => false,
 			);
 			if (indexExists) {
-				let raw: { projects?: unknown } | null = null;
+				let raw: { projects: ProjectInfo[] } | null = null;
 				try {
-					raw = JSON.parse(await fsp.readFile(this.projectsIndexPath, "utf8"));
+					const parsed: unknown = JSON.parse(await fsp.readFile(this.projectsIndexPath, "utf8"));
+					if (!isProjectsIndex(parsed)) {
+						throw new Error("unexpected projects.json shape");
+					}
+					raw = parsed;
 				} catch (error) {
 					// Backup before rebuild. Otherwise ensureDefaultProject → saveProjects
 					// would overwrite every bookmark with "default project only".
+					// Parse success is not enough: `{}` or `{projects: "nope"}` must
+					// also be backed up, or the next save destroys the only copy.
 					const backupPath = backupCorruptFile(this.projectsIndexPath);
 					console.error(`[Look] projects.json is corrupt${backupPath ? ` (backup: ${backupPath})` : ""}:`, error);
 				}
 				if (raw) {
-					const items = Array.isArray(raw.projects) ? raw.projects : [];
+					const items = raw.projects;
 					const seenCwds = new Set<string>();
 					for (const item of items) {
 						let valid = false;
