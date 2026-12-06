@@ -25,6 +25,7 @@ const REQUIRED = [
 	"apps/electron/src/main/settings/custom-providers.ts",
 	"apps/electron/src/main/im/im-storage.ts",
 	"apps/electron/src/main/mcp/manager.ts",
+	"apps/electron/src/main/settings/migrate.ts",
 ] as const;
 
 describe("corrupt JSON entry points", () => {

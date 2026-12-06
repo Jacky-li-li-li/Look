@@ -27,6 +27,7 @@
 import { getSettingsPath, getUiSettingsPath } from "@look/shared/look-storage";
 import fs from "fs";
 import path from "path";
+import { backupCorruptFile } from "../utils/atomic-writer.js";
 
 /** Legacy field names that move from settings.json → ui-settings.json. */
 const LEGACY_UI_FIELD_RENAMES: ReadonlyArray<readonly [string, string]> = [
@@ -50,13 +51,24 @@ export function migrateLegacySettings(): MigrationResult {
 
 	let data: Record<string, unknown>;
 	try {
-		data = JSON.parse(fs.readFileSync(filePath, "utf-8"));
-	} catch {
-		// Corrupt JSON — leave it alone, SDK's SettingsManager will
-		// re-read and either accept or refuse as it sees fit.
+		const parsed: unknown = JSON.parse(fs.readFileSync(filePath, "utf-8"));
+		if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+			const backupPath = backupCorruptFile(filePath);
+			console.warn(
+				`[Look] settings.json has unexpected shape${backupPath ? ` (backup: ${backupPath})` : ""}; skipping legacy migration`,
+			);
+			return { migrated: false, keys: [] };
+		}
+		data = parsed as Record<string, unknown>;
+	} catch (err) {
+		// Corrupt JSON — backup then leave alone for SettingsManager.
+		const backupPath = backupCorruptFile(filePath);
+		console.warn(
+			`[Look] Failed to parse settings.json${backupPath ? ` (backup: ${backupPath})` : ""}; skipping legacy migration:`,
+			err,
+		);
 		return { migrated: false, keys: [] };
 	}
-	if (typeof data !== "object" || data === null) return { migrated: false, keys: [] };
 
 	// Already migrated? Skip.
 	if (data._migrated === true) return { migrated: false, keys: [] };
@@ -69,9 +81,23 @@ export function migrateLegacySettings(): MigrationResult {
 	const uiOut: Record<string, unknown> = {};
 	if (fs.existsSync(getUiSettingsPath())) {
 		try {
-			Object.assign(uiOut, JSON.parse(fs.readFileSync(getUiSettingsPath(), "utf-8")));
-		} catch {
-			/* corrupt — overwrite with our values below */
+			const parsed: unknown = JSON.parse(fs.readFileSync(getUiSettingsPath(), "utf-8"));
+			if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+				Object.assign(uiOut, parsed);
+			} else {
+				// Bad shape: backup before migration rebuilds ui-settings.json.
+				const backupPath = backupCorruptFile(getUiSettingsPath());
+				console.warn(
+					`[Look] ui-settings.json has unexpected shape${backupPath ? ` (backup: ${backupPath})` : ""}; migration will rewrite`,
+				);
+			}
+		} catch (err) {
+			// Corrupt JSON: backup before migration overwrites the only copy.
+			const backupPath = backupCorruptFile(getUiSettingsPath());
+			console.warn(
+				`[Look] Failed to parse ui-settings.json${backupPath ? ` (backup: ${backupPath})` : ""}; migration will rewrite:`,
+				err,
+			);
 		}
 	}
 	for (const [oldKey, newKey] of LEGACY_UI_FIELD_RENAMES) {
