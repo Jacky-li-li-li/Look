@@ -23,3 +23,6 @@ apps/electron/tools/*/output/
 coverage/
 未命名/
 apps/electron/build/look-island/
+
+# verify-look proof runs (keep evidence locally; do not commit)
+.cursor/skills/verify-look/artifacts/runs/
