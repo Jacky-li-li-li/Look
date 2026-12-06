@@ -10,7 +10,7 @@ import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 import { getLookDir } from "@look/shared/look-storage";
-import { writeJsonFileAsync } from "../utils/atomic-writer.js";
+import { backupCorruptFile, writeJsonFileAsync } from "../utils/atomic-writer.js";
 import { SerialTail } from "../utils/serial-tail.js";
 import { McpClient } from "./client.js";
 import type { McpCallResult, McpServerConfig, McpServerStatus, McpTestResult, McpTool } from "./types.js";
@@ -192,7 +192,8 @@ export class MCPManager {
 				try {
 					raw = JSON.parse(await readFile(userConfigPath, "utf-8"));
 				} catch {
-					// 用户配置损坏：不迁移、不覆盖（loadConfigFile 会告警），也不写标记，下次重试
+					// 用户配置损坏：备份后不迁移、不覆盖，也不写标记，下次重试
+					backupCorruptFile(userConfigPath);
 					this.discoveryMigrationChecked = false;
 					return;
 				}
@@ -624,39 +625,63 @@ export class MCPManager {
 }
 
 async function loadConfigFile(filePath: string): Promise<McpServerConfig[]> {
-	// 只有文件不存在才静默（未配置是正常情况）；解析失败必须告警，
-	// 否则用户在项目里手写的 mcp.json 多一个逗号就会让全部 MCP server 无声消失。
+	// Missing file is normal (unconfigured). Parse/shape failures must backup
+	// before falling back — otherwise a later persistConfig writes {} and
+	// destroys the only copy of user MCP servers (same class as LOOK_HOME JSON).
 	if (!existsSync(filePath)) return [];
+	let raw: string;
 	try {
-		const raw = await readFile(filePath, "utf-8");
-		const parsed = JSON.parse(raw);
-		const servers = parsed.mcpServers ?? parsed.servers ?? {};
-		const results: McpServerConfig[] = [];
-		for (const [name, rawConfig] of Object.entries(servers)) {
-			if (typeof rawConfig !== "object" || !rawConfig) continue;
-			const c = rawConfig as Record<string, unknown>;
-			results.push(
-				normalizeConfig({
-					name,
-					type: (c.type as McpServerConfig["type"]) ?? "stdio",
-					command: c.command as string | undefined,
-					args: c.args as string[] | undefined,
-					env: c.env as Record<string, string> | undefined,
-					url: c.url as string | undefined,
-					headers: c.headers as Record<string, string> | undefined,
-					enabled: (c.enabled as boolean) ?? true,
-					required: typeof c.required === "boolean" ? c.required : undefined,
-				}),
-			);
-		}
-		return results;
+		raw = await readFile(filePath, "utf-8");
 	} catch (error) {
+		console.warn(`[MCP] 无法读取配置文件 ${filePath}:`, error instanceof Error ? error.message : String(error));
+		return [];
+	}
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(raw);
+	} catch (error) {
+		const backupPath = backupCorruptFile(filePath);
 		console.warn(
-			`[MCP] 无法解析配置文件 ${filePath}，该文件的 MCP 配置已被跳过:`,
+			`[MCP] 无法解析配置文件 ${filePath}${backupPath ? ` (backup: ${backupPath})` : ""}，该文件的 MCP 配置已被跳过:`,
 			error instanceof Error ? error.message : String(error),
 		);
 		return [];
 	}
+	if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+		const backupPath = backupCorruptFile(filePath);
+		console.warn(
+			`[MCP] 配置文件形状异常 ${filePath}${backupPath ? ` (backup: ${backupPath})` : ""}，该文件的 MCP 配置已被跳过`,
+		);
+		return [];
+	}
+	const record = parsed as { mcpServers?: unknown; servers?: unknown };
+	const servers = record.mcpServers ?? record.servers ?? {};
+	if (typeof servers !== "object" || servers === null || Array.isArray(servers)) {
+		const backupPath = backupCorruptFile(filePath);
+		console.warn(
+			`[MCP] 配置文件 servers 形状异常 ${filePath}${backupPath ? ` (backup: ${backupPath})` : ""}，该文件的 MCP 配置已被跳过`,
+		);
+		return [];
+	}
+	const results: McpServerConfig[] = [];
+	for (const [name, rawConfig] of Object.entries(servers as Record<string, unknown>)) {
+		if (typeof rawConfig !== "object" || !rawConfig) continue;
+		const c = rawConfig as Record<string, unknown>;
+		results.push(
+			normalizeConfig({
+				name,
+				type: (c.type as McpServerConfig["type"]) ?? "stdio",
+				command: c.command as string | undefined,
+				args: c.args as string[] | undefined,
+				env: c.env as Record<string, string> | undefined,
+				url: c.url as string | undefined,
+				headers: c.headers as Record<string, string> | undefined,
+				enabled: (c.enabled as boolean) ?? true,
+				required: typeof c.required === "boolean" ? c.required : undefined,
+			}),
+		);
+	}
+	return results;
 }
 
 function normalizeConfig(config: McpServerConfig): McpServerConfig {
