@@ -4,17 +4,30 @@
  * Pure Node (no Playwright). Talks to Electron via --remote-debugging-port.
  */
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync, rmSync, openSync, closeSync } from "node:fs";
-import { join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import {
+	existsSync,
+	mkdirSync,
+	readFileSync,
+	writeFileSync,
+	rmSync,
+	openSync,
+	closeSync,
+	realpathSync,
+} from "node:fs";
+import { join, resolve, dirname, basename, sep } from "node:path";
+import { homedir } from "node:os";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { setTimeout as sleep } from "node:timers/promises";
 
 const __dirname = fileURLToPath(new URL(".", import.meta.url));
 const SKILL_ROOT = resolve(__dirname, "..");
 const REPO_ROOT = resolve(SKILL_ROOT, "../../..");
-const STATE_PATH = join(SKILL_ROOT, "artifacts", "runs", "active-run.json");
+const RUNS_ROOT = join(SKILL_ROOT, "artifacts", "runs");
+const STATE_PATH = join(RUNS_ROOT, "active-run.json");
 const DEFAULT_CDP = 9222;
 const VITE_PORT = 5174;
+/** Safe disposable run ids only — no path separators, spaces, or `..`. */
+export const RUN_ID_RE = /^[A-Za-z0-9._-]+$/;
 
 function usage() {
 	console.log(`usage:
@@ -26,7 +39,7 @@ function usage() {
   control-look screenshot [--path <file>]
   control-look click-aria --name <accessibleName>
   control-look wait-ready [--name <accessibleName>] [--timeout ms]
-  control-look cleanup
+  control-look cleanup [--force]
 `);
 }
 
@@ -36,8 +49,123 @@ function loadState() {
 }
 
 function saveState(state) {
-	mkdirSync(join(SKILL_ROOT, "artifacts", "runs"), { recursive: true });
+	mkdirSync(RUNS_ROOT, { recursive: true });
 	writeFileSync(STATE_PATH, JSON.stringify(state, null, 2));
+}
+
+/** Resolve as far as the filesystem allows (handles missing leaf + symlink parents). */
+export function resolvePathForGuard(inputPath) {
+	const absolute = resolve(inputPath);
+	const parts = [];
+	let cur = absolute;
+	while (true) {
+		try {
+			const real = realpathSync(cur);
+			return parts.length ? join(real, ...parts.reverse()) : real;
+		} catch {
+			const parent = dirname(cur);
+			if (parent === cur) return absolute;
+			parts.push(basename(cur));
+			cur = parent;
+		}
+	}
+}
+
+export function isPathEqualOrInside(child, parent) {
+	const childAbs = resolve(child);
+	const parentAbs = resolve(parent);
+	if (childAbs === parentAbs) return true;
+	const prefix = parentAbs.endsWith(sep) ? parentAbs : parentAbs + sep;
+	return childAbs.startsWith(prefix);
+}
+
+export function assertSafeRunId(runId) {
+	if (typeof runId !== "string" || !RUN_ID_RE.test(runId) || runId === "." || runId === "..") {
+		throw new Error(
+			`invalid --run-id ${JSON.stringify(runId)}; must match ${String(RUN_ID_RE)} and must not be "." or ".."`,
+		);
+	}
+	return runId;
+}
+
+/**
+ * Refuse real ~/.look / ~/.look-dev (and anything inside them), including
+ * trailing slashes, unresolved relatives, and symlink escapes.
+ * Also require lookHome to sit under artifacts/runs/<safeId>/.
+ */
+export function assertDisposableLookHome(lookHome, runId, { homeDir = homedir() } = {}) {
+	assertSafeRunId(runId);
+	const resolvedHome = resolvePathForGuard(lookHome);
+	const runRoot = resolve(RUNS_ROOT, runId);
+
+	// Forbidden trees first (covers trailing slashes, relatives, and symlinks into real homes).
+	for (const name of [".look", ".look-dev"]) {
+		const forbidden = join(homeDir, name);
+		const forbiddenResolved = resolvePathForGuard(forbidden);
+		if (isPathEqualOrInside(resolvedHome, forbiddenResolved)) {
+			throw new Error(
+				`refusing to use ${name} (or a path inside it); pass a disposable --look-home under artifacts/runs/<run-id>/`,
+			);
+		}
+	}
+
+	if (!isPathEqualOrInside(resolvedHome, runRoot)) {
+		throw new Error(
+			`refusing --look-home ${JSON.stringify(lookHome)} → ${resolvedHome}; must be under ${runRoot}/`,
+		);
+	}
+	return resolvedHome;
+}
+
+export function runPathsFor(runId) {
+	assertSafeRunId(runId);
+	const runRoot = join(RUNS_ROOT, runId);
+	return {
+		runRoot,
+		lookHome: join(runRoot, "look-home"),
+		userDataDir: join(runRoot, "electron-user-data"),
+		evidenceDir: join(runRoot, "evidence"),
+		logPath: join(runRoot, "launch.log"),
+	};
+}
+
+/** SIGTERM process groups, wait, then SIGKILL. Safe if pids are already gone. */
+export async function killTrackedPids(pids, { graceMs = 1500, log = console.error } = {}) {
+	const entries = Object.entries(pids || {}).filter(([, pid]) => Number.isInteger(pid) && pid > 0);
+	for (const [label, pid] of entries) {
+		try {
+			process.kill(-pid, "SIGTERM");
+		} catch {
+			try {
+				process.kill(pid, "SIGTERM");
+			} catch {
+				/* already gone */
+			}
+		}
+		log(`sent SIGTERM to ${label} pid ${pid} (process group)`);
+	}
+	if (entries.length) await sleep(graceMs);
+	for (const [, pid] of entries) {
+		try {
+			process.kill(-pid, "SIGKILL");
+		} catch {
+			try {
+				process.kill(pid, "SIGKILL");
+			} catch {
+				/* gone */
+			}
+		}
+	}
+}
+
+export function isPidAlive(pid) {
+	if (!Number.isInteger(pid) || pid <= 0) return false;
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch {
+		return false;
+	}
 }
 
 async function waitHttp(url, { timeoutMs = 90_000, ok = (r) => r.ok } = {}) {
@@ -97,8 +225,8 @@ async function withCdpSession(port, fn) {
 	if (!WS) throw new Error("No WebSocket implementation; need Node >= 22");
 
 	const ws = new WS(wsUrl);
-	await new Promise((resolve, reject) => {
-		ws.addEventListener("open", () => resolve());
+	await new Promise((resolveOpen, reject) => {
+		ws.addEventListener("open", () => resolveOpen());
 		ws.addEventListener("error", (err) => reject(err));
 	});
 
@@ -108,18 +236,18 @@ async function withCdpSession(port, fn) {
 		const data = typeof ev.data === "string" ? ev.data : ev.data.toString();
 		const msg = JSON.parse(data);
 		if (msg.id && pending.has(msg.id)) {
-			const { resolve, reject } = pending.get(msg.id);
+			const { resolve: res, reject: rej } = pending.get(msg.id);
 			pending.delete(msg.id);
-			if (msg.error) reject(new Error(JSON.stringify(msg.error)));
-			else resolve(msg.result);
+			if (msg.error) rej(new Error(JSON.stringify(msg.error)));
+			else res(msg.result);
 		}
 	};
 	ws.addEventListener("message", onMessage);
 
 	const send = (method, params = {}) =>
-		new Promise((resolve, reject) => {
+		new Promise((res, rej) => {
 			const id = nextId++;
-			pending.set(id, { resolve, reject });
+			pending.set(id, { resolve: res, reject: rej });
 			ws.send(JSON.stringify({ id, method, params }));
 		});
 
@@ -131,26 +259,42 @@ async function withCdpSession(port, fn) {
 }
 
 async function cmdLaunch(args) {
-	const runId = argValue(args, "--run-id") || `run-${Date.now()}`;
+	const rawRunId = argValue(args, "--run-id") || `run-${Date.now()}`;
+	const runId = assertSafeRunId(rawRunId);
 	const cdpPort = Number(argValue(args, "--cdp-port") || DEFAULT_CDP);
-	const lookHome =
-		argValue(args, "--look-home") || join(SKILL_ROOT, "artifacts", "runs", runId, "look-home");
-	const evidenceDir = join(SKILL_ROOT, "artifacts", "runs", runId, "evidence");
+	const paths = runPathsFor(runId);
+	const lookHome = assertDisposableLookHome(
+		argValue(args, "--look-home") || paths.lookHome,
+		runId,
+	);
+	const { userDataDir, evidenceDir, logPath } = paths;
+
 	mkdirSync(lookHome, { recursive: true });
+	mkdirSync(userDataDir, { recursive: true });
 	mkdirSync(evidenceDir, { recursive: true });
-	mkdirSync(join(SKILL_ROOT, "artifacts", "runs"), { recursive: true });
+	mkdirSync(RUNS_ROOT, { recursive: true });
 
 	if (existsSync(STATE_PATH)) {
 		throw new Error(`active run already exists at ${STATE_PATH}; run cleanup first`);
 	}
 
-	// Refuse to drive a non-disposable shared home
-	if (lookHome === join(process.env.HOME || "", ".look") || lookHome === join(process.env.HOME || "", ".look-dev")) {
-		throw new Error("refusing to use ~/.look or ~/.look-dev; pass a disposable --look-home");
-	}
-
-	const logPath = join(SKILL_ROOT, "artifacts", "runs", runId, "launch.log");
 	const logFd = openSync(logPath, "a");
+	const pids = {};
+	const state = {
+		runId,
+		lookHome,
+		userDataDir,
+		evidenceDir,
+		cdpPort,
+		vitePort: VITE_PORT,
+		pids,
+		startedAt: new Date().toISOString(),
+		repoRoot: REPO_ROOT,
+		logPath,
+		partial: true,
+	};
+	// Persist early so a crashed/killed launch still leaves pids for cleanup.
+	saveState(state);
 
 	const env = {
 		...process.env,
@@ -158,79 +302,94 @@ async function cmdLaunch(args) {
 		SANDBOX_GPU_WORKAROUND: process.env.SANDBOX_GPU_WORKAROUND || "1",
 		ELECTRON_DISABLE_SECURITY_WARNINGS: "true",
 	};
-	// Ensure Vite does not inherit a production Supabase gate unless the operator set one.
-	// Leave VITE_* as-is if already present so real configs still work.
 
-	// Bind IPv4 explicitly: default Vite "localhost" can be ::1-only, while
-	// Electron and this harness use 127.0.0.1 (and application.ts loads :5174).
-	const vite = spawn(
-		"npm",
-		["run", "dev:renderer", "--workspace=@look/electron", "--", "--host", "127.0.0.1", "--port", String(VITE_PORT), "--strictPort"],
-		{
-			cwd: REPO_ROOT,
+	let launchOk = false;
+	try {
+		// Bind IPv4 explicitly: default Vite "localhost" can be ::1-only, while
+		// Electron and this harness use 127.0.0.1 (and application.ts loads :5174).
+		const vite = spawn(
+			"npm",
+			[
+				"run",
+				"dev:renderer",
+				"--workspace=@look/electron",
+				"--",
+				"--host",
+				"127.0.0.1",
+				"--port",
+				String(VITE_PORT),
+				"--strictPort",
+			],
+			{
+				cwd: REPO_ROOT,
+				env,
+				stdio: ["ignore", logFd, logFd],
+				detached: true,
+			},
+		);
+		vite.unref();
+		pids.vite = vite.pid;
+		saveState(state);
+
+		await waitHttp(`http://127.0.0.1:${VITE_PORT}/`, { timeoutMs: 120_000 });
+
+		const mainEntry = join(REPO_ROOT, "apps/electron/dist/src/main/index.js");
+		if (!existsSync(mainEntry)) {
+			const build = spawn("npm", ["run", "build:main", "--workspace=@look/electron"], {
+				cwd: REPO_ROOT,
+				env,
+				stdio: ["ignore", logFd, logFd],
+			});
+			const code = await new Promise((resolveExit) => build.on("exit", resolveExit));
+			if (code !== 0) throw new Error(`build:main failed with ${code}; see ${logPath}`);
+		}
+
+		const electronBin = join(REPO_ROOT, "node_modules/.bin/electron");
+		// Chromium switches MUST precede the app entry or Electron treats them as app argv.
+		// --user-data-dir isolates requestSingleInstanceLock + Chromium profile from the real Look app.
+		const electronArgs = [
+			`--remote-debugging-port=${cdpPort}`,
+			`--user-data-dir=${userDataDir}`,
+			"--disable-dev-shm-usage",
+			"--no-sandbox",
+			"--disable-gpu-sandbox",
+			"--in-process-gpu",
+			mainEntry,
+		];
+		const electron = spawn(electronBin, electronArgs, {
+			cwd: join(REPO_ROOT, "apps/electron"),
 			env,
 			stdio: ["ignore", logFd, logFd],
 			detached: true,
-		},
-	);
-	vite.unref();
-
-	await waitHttp(`http://127.0.0.1:${VITE_PORT}/`, { timeoutMs: 120_000 });
-
-	// Build main if missing
-	const mainEntry = join(REPO_ROOT, "apps/electron/dist/src/main/index.js");
-	if (!existsSync(mainEntry)) {
-		const build = spawn("npm", ["run", "build:main", "--workspace=@look/electron"], {
-			cwd: REPO_ROOT,
-			env,
-			stdio: ["ignore", logFd, logFd],
 		});
-		const code = await new Promise((resolve) => build.on("exit", resolve));
-		if (code !== 0) throw new Error(`build:main failed with ${code}; see ${logPath}`);
+		electron.unref();
+		pids.electron = electron.pid;
+		saveState(state);
+
+		await waitHttp(`http://127.0.0.1:${cdpPort}/json/version`, { timeoutMs: 120_000 });
+		const start = Date.now();
+		while (Date.now() - start < 120_000) {
+			const pages = await listPages(cdpPort);
+			if (pages.some((p) => (p.url || "").includes(`localhost:${VITE_PORT}`))) break;
+			if (pages.length) break;
+			await sleep(500);
+		}
+
+		delete state.partial;
+		saveState(state);
+		launchOk = true;
+		console.log(JSON.stringify({ ok: true, ...state }, null, 2));
+	} finally {
+		try {
+			closeSync(logFd);
+		} catch {
+			/* already closed */
+		}
+		if (!launchOk) {
+			await killTrackedPids(pids);
+			rmSync(STATE_PATH, { force: true });
+		}
 	}
-
-	const electronBin = join(REPO_ROOT, "node_modules/.bin/electron");
-	// Chromium switches MUST precede the app entry or Electron treats them as app argv.
-	const electronArgs = [
-		`--remote-debugging-port=${cdpPort}`,
-		"--disable-dev-shm-usage",
-		"--no-sandbox",
-		"--disable-gpu-sandbox",
-		"--in-process-gpu",
-		mainEntry,
-	];
-	const electron = spawn(electronBin, electronArgs, {
-		cwd: join(REPO_ROOT, "apps/electron"),
-		env,
-		stdio: ["ignore", logFd, logFd],
-		detached: true,
-	});
-	electron.unref();
-	closeSync(logFd);
-
-	await waitHttp(`http://127.0.0.1:${cdpPort}/json/version`, { timeoutMs: 120_000 });
-	// Wait until a page target pointing at the Vite origin appears
-	const start = Date.now();
-	while (Date.now() - start < 120_000) {
-		const pages = await listPages(cdpPort);
-		if (pages.some((p) => (p.url || "").includes(`localhost:${VITE_PORT}`))) break;
-		if (pages.length) break;
-		await sleep(500);
-	}
-
-	const state = {
-		runId,
-		lookHome,
-		evidenceDir,
-		cdpPort,
-		vitePort: VITE_PORT,
-		pids: { vite: vite.pid, electron: electron.pid },
-		startedAt: new Date().toISOString(),
-		repoRoot: REPO_ROOT,
-		logPath,
-	};
-	saveState(state);
-	console.log(JSON.stringify({ ok: true, ...state }, null, 2));
 }
 
 async function cmdDoctor() {
@@ -265,22 +424,35 @@ async function cmdDoctor() {
 	}
 
 	push("look-home", existsSync(state.lookHome), state.lookHome);
+	let lookHomeDisposable = false;
+	try {
+		assertDisposableLookHome(state.lookHome, state.runId);
+		lookHomeDisposable = true;
+	} catch (err) {
+		push("look-home-disposable", false, String(err));
+	}
+	if (lookHomeDisposable) push("look-home-disposable", true, state.lookHome);
+
+	const runRoot = resolve(RUNS_ROOT, state.runId);
+	const userDataDir = state.userDataDir || "";
+	const userDataOk =
+		Boolean(userDataDir) &&
+		existsSync(userDataDir) &&
+		isPathEqualOrInside(resolvePathForGuard(userDataDir), runRoot);
 	push(
-		"look-home-disposable",
-		!state.lookHome.endsWith("/.look") && !state.lookHome.endsWith("/.look-dev"),
-		state.lookHome,
+		"user-data-dir",
+		userDataOk,
+		userDataDir
+			? `${userDataDir}${userDataOk ? "" : " (must exist under run directory)"}`
+			: "missing userDataDir in active-run.json",
 	);
 
-	const alive = (pid) => {
-		try {
-			process.kill(pid, 0);
-			return true;
-		} catch {
-			return false;
-		}
-	};
-	push("vite-pid", alive(state.pids.vite), `pid ${state.pids.vite}`);
-	push("electron-pid", alive(state.pids.electron), `pid ${state.pids.electron}`);
+	push("vite-pid", isPidAlive(state.pids?.vite), `pid ${state.pids?.vite}`);
+	push("electron-pid", isPidAlive(state.pids?.electron), `pid ${state.pids?.electron}`);
+
+	if (state.partial) {
+		push("launch-complete", false, "active-run.json still marked partial; launch may have failed mid-way");
+	}
 
 	report.ok = report.checks.every((c) => c.ok);
 	console.log(JSON.stringify(report, null, 2));
@@ -361,7 +533,6 @@ async function cmdClickAria(args) {
 	console.log(JSON.stringify({ ok: true, ...result }, null, 2));
 }
 
-
 async function cmdWaitReady(args) {
 	const state = loadState();
 	const name = argValue(args, "--name") || "Sidebar navigation";
@@ -400,31 +571,22 @@ async function cmdWaitReady(args) {
 	throw new Error(`wait-ready timeout for AX name ${JSON.stringify(name)}; last=${lastCount}`);
 }
 
-async function cmdCleanup() {
+async function cmdCleanup(args = []) {
+	const force = args.includes("--force");
 	if (!existsSync(STATE_PATH)) {
 		console.log(JSON.stringify({ ok: true, note: "no active run" }));
 		return;
 	}
-	const state = loadState();
-	for (const [label, pid] of Object.entries(state.pids || {})) {
-		if (!pid) continue;
-		try {
-			process.kill(-pid, "SIGTERM");
-		} catch {
-			try { process.kill(pid, "SIGTERM"); } catch { /* already gone */ }
-		}
-		console.error(`sent SIGTERM to ${label} pid ${pid} (process group)`);
+	let state;
+	try {
+		state = loadState();
+	} catch (err) {
+		if (!force) throw err;
+		rmSync(STATE_PATH, { force: true });
+		console.log(JSON.stringify({ ok: true, note: "removed unreadable active-run.json", force: true }));
+		return;
 	}
-	await sleep(1500);
-	for (const pid of Object.values(state.pids || {})) {
-		if (!pid) continue;
-		try {
-			process.kill(-pid, "SIGKILL");
-		} catch {
-			try { process.kill(pid, "SIGKILL"); } catch { /* gone */ }
-		}
-	}
-	// Keep evidenceDir and lookHome; only clear the active pointer.
+	await killTrackedPids(state.pids || {});
 	rmSync(STATE_PATH, { force: true });
 	console.log(
 		JSON.stringify(
@@ -432,7 +594,10 @@ async function cmdCleanup() {
 				ok: true,
 				evidenceDir: state.evidenceDir,
 				lookHome: state.lookHome,
-				note: "evidence and look-home retained; active-run.json removed",
+				userDataDir: state.userDataDir,
+				partial: Boolean(state.partial),
+				force,
+				note: "evidence, look-home, and electron-user-data retained; active-run.json removed",
 			},
 			null,
 			2,
@@ -446,25 +611,36 @@ function argValue(args, flag) {
 	return args[i + 1];
 }
 
-const [cmd, ...rest] = process.argv.slice(2);
-const commands = {
-	launch: () => cmdLaunch(rest),
-	doctor: () => cmdDoctor(),
-	cdp: () => cmdCdp(rest),
-	eval: () => cmdEval(rest),
-	"ax-tree": () => cmdAxTree(rest),
-	screenshot: () => cmdScreenshot(rest),
-	"click-aria": () => cmdClickAria(rest),
-	"wait-ready": () => cmdWaitReady(rest),
-	cleanup: () => cmdCleanup(),
-};
+export async function main(argv = process.argv.slice(2)) {
+	const [cmd, ...rest] = argv;
+	const commands = {
+		launch: () => cmdLaunch(rest),
+		doctor: () => cmdDoctor(),
+		cdp: () => cmdCdp(rest),
+		eval: () => cmdEval(rest),
+		"ax-tree": () => cmdAxTree(rest),
+		screenshot: () => cmdScreenshot(rest),
+		"click-aria": () => cmdClickAria(rest),
+		"wait-ready": () => cmdWaitReady(rest),
+		cleanup: () => cmdCleanup(rest),
+	};
 
-if (!cmd || !commands[cmd]) {
-	usage();
-	process.exit(cmd ? 1 : 0);
+	if (!cmd || !commands[cmd]) {
+		usage();
+		process.exit(cmd ? 1 : 0);
+		return;
+	}
+
+	await commands[cmd]();
 }
 
-commands[cmd]().catch((err) => {
-	console.error(String(err?.stack || err));
-	process.exit(1);
-});
+const isMain =
+	Boolean(process.argv[1]) && import.meta.url === pathToFileURL(resolve(process.argv[1])).href;
+
+if (isMain) {
+	main().catch((err) => {
+		console.error(String(err?.stack || err));
+		process.exit(1);
+	});
+}
+

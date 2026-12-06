@@ -17,10 +17,11 @@ node .cursor/skills/verify-look/scripts/control-look.mjs launch --run-id verify-
 
 What it does:
 
-- Sets a disposable `LOOK_HOME` under `.cursor/skills/verify-look/artifacts/runs/<run-id>/look-home` (never `~/.look` / `~/.look-dev`).
+- Sets a disposable `LOOK_HOME` under `.cursor/skills/verify-look/artifacts/runs/<run-id>/look-home` (never `~/.look` / `~/.look-dev`, and never a path inside those trees). `--run-id` must match `^[A-Za-z0-9._-]+$`; `--look-home` must resolve under that same `artifacts/runs/<run-id>/` directory.
+- Isolates Chromium / Electron `userData` under `.cursor/skills/verify-look/artifacts/runs/<run-id>/electron-user-data` via `--user-data-dir` **before** the app entry. `requestSingleInstanceLock` keys off `userData`, not `LOOK_HOME` — without this switch a verify launch fights or pollutes the real Look app’s profile and single-instance lock.
 - Starts Vite on **5174** (`npm run dev:renderer --workspace=@look/electron`).
-- Builds main if `apps/electron/dist/src/main/index.js` is missing, then starts Electron with Chromium switches **before** the app entry (`--remote-debugging-port=9222 --disable-dev-shm-usage --no-sandbox …`) plus `SANDBOX_GPU_WORKAROUND=1`. Switches after the entry are ignored by Chromium and the renderer will die on broken `/dev/shm`.
-- Writes `.cursor/skills/verify-look/artifacts/runs/active-run.json` (pids, ports, paths).
+- Builds main if `apps/electron/dist/src/main/index.js` is missing, then starts Electron with Chromium switches **before** the app entry (`--remote-debugging-port=9222 --user-data-dir=… --disable-dev-shm-usage --no-sandbox …`) plus `SANDBOX_GPU_WORKAROUND=1`. Switches after the entry are ignored by Chromium and the renderer will die on broken `/dev/shm`.
+- Writes `.cursor/skills/verify-look/artifacts/runs/active-run.json` early (partial, with pids as they appear). A failed launch SIGTERM/SIGKILL’s recorded pids and clears the pointer; if the harness itself is killed mid-launch, `cleanup` (or `cleanup --force`) still reaps from the partial state.
 
 Ready means: Vite answers on 5174 **and** CDP `/json/version` answers **and** a page target exists. After launch, run `wait-ready` before driving — the first paint can lag behind CDP. Headless Linux needs a display: start `Xvfb :99` (or `xvfb-run`) and export `DISPLAY` **before** launch so Electron keeps the display after the launch process exits.
 
@@ -32,7 +33,7 @@ Teardown is `cleanup` (below). Only one active run at a time; launch refuses if 
 node .cursor/skills/verify-look/scripts/control-look.mjs doctor
 ```
 
-Read-only. Requires every check `ok: true`: Vite, CDP, renderer page, disposable LOOK_HOME, vite/electron pids alive. Run this first whenever anything looks off. Exit code 1 on failure.
+Read-only. Requires every check `ok: true`: Vite, CDP, renderer page, disposable LOOK_HOME, `userData` under the run directory, vite/electron pids alive, launch not still marked partial. Run this first whenever anything looks off. Exit code 1 on failure.
 
 ## Drive
 
@@ -68,22 +69,24 @@ Cleanup must not delete this evidence directory.
 
 ```bash
 node .cursor/skills/verify-look/scripts/control-look.mjs cleanup
+# or, if active-run.json is partial / unreadable after a crash:
+node .cursor/skills/verify-look/scripts/control-look.mjs cleanup --force
 ```
 
-SIGTERM then SIGKILL only the pids recorded in `active-run.json`. Removes the active pointer. Leaves `evidence/` and the disposable `look-home` for inspection.
+SIGTERM then SIGKILL only the pids recorded in `active-run.json` (including partial launches). Removes the active pointer. Leaves `evidence/`, the disposable `look-home`, and `electron-user-data` for inspection.
 
 ## Helpers
 
 | Command | Purpose |
 | --- | --- |
-| `launch` | Start isolated Vite + Electron; write active-run state |
-| `doctor` | Read-only health of the active run |
+| `launch` | Start isolated Vite + Electron (`LOOK_HOME` + `--user-data-dir`); write active-run state |
+| `doctor` | Read-only health of the active run (includes userData under run dir) |
 | `ax-tree` | Dump Accessibility.getFullAXTree to a file |
 | `screenshot` | PNG via Page.captureScreenshot |
 | `click-aria --name` | Click the AX node with that accessible name |
 | `wait-ready` | Poll until DOM complete and an AX name (default `Sidebar navigation`) appears |
 | `eval` / `cdp` | Low-level Runtime / raw CDP |
-| `cleanup` | Stop this run’s processes; keep evidence |
+| `cleanup [--force]` | Stop this run’s processes; keep evidence |
 
 ## Feature map
 

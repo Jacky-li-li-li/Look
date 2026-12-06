@@ -5,7 +5,7 @@ Maintained source for verifying user-facing Look behavior. Read this index, then
 ## Baseline preconditions
 
 - Launch Look with `control-look.mjs launch` so Vite is on `http://127.0.0.1:5174` and Electron exposes CDP on `9222`.
-- Use the disposable `LOOK_HOME` printed by launch (under `artifacts/runs/<run-id>/look-home`).
+- Use the disposable `LOOK_HOME` printed by launch (under `artifacts/runs/<run-id>/look-home`) and the matching `--user-data-dir` under `artifacts/runs/<run-id>/electron-user-data`.
 - Run `control-look.mjs doctor` and require every check `ok: true`.
 - Never drive an instance that was not started by this verification run.
 - Unset `VITE_SUPABASE_URL` / `VITE_SUPABASE_ANON_KEY` unless the journey is login (configured Supabase shows `LoginScreen` before the shell).

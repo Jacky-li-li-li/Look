@@ -27,5 +27,5 @@ Preconditions:
 ## Gotchas
 
 - If Supabase is configured, the AX tree shows login fields instead — unset `VITE_SUPABASE_*` or treat that as a different feature.
-- Single-instance lock: a second Electron on the same LOOK_HOME quits immediately; always use the run’s disposable home.
+- Single-instance lock keys off Electron `userData`, not `LOOK_HOME`. Launch always passes `--user-data-dir=<run>/electron-user-data` before the app entry so verify runs do not quit against (or write into) the real Look Chromium profile. A second Electron that shares that same `user-data-dir` still quits immediately.
 - Vite must stay on 5174 (`strictPort`); a stolen port makes Electron load a blank window.
