@@ -76,14 +76,15 @@ describe("CustomProvidersStore", () => {
 	});
 
 	// ── Test 2: load tolerates malformed JSON ──
-	it("load() tolerates malformed JSON", () => {
-		// Write truly invalid JSON directly (bypass writeFile's JSON.stringify)
+	it("load() tolerates malformed JSON and keeps a backup", () => {
 		fs.mkdirSync(path.dirname(filePath), { recursive: true });
 		fs.writeFileSync(filePath, "THIS IS NOT JSON {{{");
 		const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
 		expect(() => store.load()).not.toThrow();
 		expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("Failed to parse"), expect.anything());
 		warnSpy.mockRestore();
+		const backups = fs.readdirSync(dir).filter((name) => name.startsWith("custom-providers.json.corrupt-"));
+		expect(backups).toHaveLength(1);
 		expect(store.list()).toEqual([]);
 	});
 
@@ -253,8 +254,13 @@ describe("CustomProvidersStore", () => {
 	});
 
 	// ── Test 24: list tolerates corrupt file ──
-	it("list() returns empty when file is corrupt", () => {
-		writeFile(filePath, "{{{ not json");
+	it("list() returns empty when file is corrupt and keeps a backup", () => {
+		fs.writeFileSync(filePath, "{{{ not json");
+		const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
 		expect(store.list()).toEqual([]);
+		warnSpy.mockRestore();
+		const backups = fs.readdirSync(dir).filter((name) => name.startsWith("custom-providers.json.corrupt-"));
+		expect(backups).toHaveLength(1);
+		expect(fs.readFileSync(path.join(dir, backups[0]!), "utf8")).toBe("{{{ not json");
 	});
 });

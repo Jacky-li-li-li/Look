@@ -1,26 +1,3 @@
-// ============================================================
-// Sensitive path guard - reject renderer read/write of sensitive local paths
-//
-// The renderer is sandboxed by CSP + contextIsolation, but once an XSS
-// breaks in, IPC becomes the attack surface. Channels that accept absolute
-// paths (file:read / file:stat / shared:export) must block sensitive areas
-// server-side instead of trusting "the renderer is trusted UI".
-//
-// Rules:
-//   1. Dot-path segments under home (~/.ssh, ~/.zshrc, ~/.aws, ~/.config,
-//      ~/.gnupg, ~/.npmrc ...) - credential/config concentration
-//   2. The whole LOOK_HOME tree (~/.look, ~/.look-dev) - auth.json /
-//      models.json / custom-providers.json / im-*.json credentials (except
-//      the <LOOK_HOME>/shared/ project shared area, which is user file space
-//      and is guarded by its own resolver)
-//   3. macOS ~/Library critical dirs (LaunchAgents / LaunchDaemons /
-//      Preferences / Keychains ...) - persistence/privilege carriers
-//
-// Callers resolve lexically first (path.resolve); for paths that exist,
-// re-check the realpath result to also block symlinks pointing into
-// sensitive areas (this function applies to both forms).
-// ============================================================
-
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -68,12 +45,6 @@ export function isSensitivePath(resolved: string): boolean {
 	const home = os.homedir();
 	if (!home) return false;
 
-	// 1. LOOK_HOME tree (checked FIRST: LOOK_HOME itself is usually a dot dir
-	//    like ~/.look, so the home dot-segment rule below would otherwise
-	//    reject its own shared/ area). Everything under LOOK_HOME is
-	//    sensitive (auth.json / models.json / custom-providers.json / im-*.json
-	//    credentials) except the <LOOK_HOME>/shared/ project shared area,
-	//    which is user file space guarded by its own resolver.
 	const lookDir = getLookDir();
 	if (lookDir && isInside(lookDir, resolved)) {
 		const relLook = path.relative(lookDir, resolved);
@@ -81,14 +52,12 @@ export function isSensitivePath(resolved: string): boolean {
 		return first !== "shared";
 	}
 
-	// 2. dot segments under home (~/.ssh, ~/.zshrc, ~/.aws, ~/.config, ...)
 	if (isInside(home, resolved)) {
 		const rel = path.relative(home, resolved);
 		const first = rel.split(path.sep)[0] ?? "";
 		if (first.startsWith(".")) return true;
 	}
 
-	// 3. macOS ~/Library critical dirs
 	if (process.platform === "darwin") {
 		const libraryDir = path.join(home, "Library");
 		if (isInside(libraryDir, resolved)) {

@@ -16,7 +16,7 @@ import fs from "node:fs";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { decryptApiKey, encryptApiKey } from "../security/secrets.js";
-import { writeJsonFile } from "../utils/atomic-writer.js";
+import { backupCorruptFile, writeJsonFile } from "../utils/atomic-writer.js";
 
 // ProviderConfigInput is exported from the SDK's model-registry module but not
 // re-exported from the package entry point. Re-declare it here so callers can
@@ -163,7 +163,11 @@ export class CustomProvidersStore {
 		try {
 			raw = JSON.parse(fs.readFileSync(this.filePath, "utf8"));
 		} catch (err) {
-			console.warn(`[Look] Failed to parse ${this.filePath}, skipping custom providers:`, err);
+			const backupPath = backupCorruptFile(this.filePath);
+			console.warn(
+				`[Look] Failed to parse ${this.filePath}${backupPath ? ` (backup: ${backupPath})` : ""}, skipping custom providers:`,
+				err,
+			);
 			return;
 		}
 		if (!raw.providers || !Array.isArray(raw.providers)) {
@@ -197,7 +201,12 @@ export class CustomProvidersStore {
 				if (p.apiKey) p.apiKey = decryptApiKey(p.apiKey);
 			}
 			return providers;
-		} catch {
+		} catch (err) {
+			const backupPath = backupCorruptFile(this.filePath);
+			console.warn(
+				`[Look] Failed to parse ${this.filePath}${backupPath ? ` (backup: ${backupPath})` : ""}, returning empty providers:`,
+				err,
+			);
 			return [];
 		}
 	}

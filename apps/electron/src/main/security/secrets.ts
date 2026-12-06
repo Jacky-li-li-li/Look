@@ -1,16 +1,8 @@
-// ============================================================
-// Secrets — safeStorage-backed API key encryption/decryption
-//
-// Uses Electron's safeStorage (OS keychain) to protect API keys
-// stored in auth.json and custom-providers.json. Mirrors the
-// pattern established in im-storage.ts for IM appSecret storage.
-// ============================================================
-
 import fs from "node:fs";
 import path from "node:path";
 import type { Credential, CredentialInfo, CredentialStore } from "@earendil-works/pi-ai";
 import { safeStorage } from "electron";
-import { writeJsonFile } from "../utils/atomic-writer.js";
+import { readJsonFileWithCorruptBackup, writeJsonFile } from "../utils/atomic-writer.js";
 import { notePlaintextFallback } from "./secret-storage-status.js";
 
 const ENCRYPTED_PREFIX = "enc:";
@@ -86,20 +78,15 @@ export class EncryptedCredentialStore implements CredentialStore {
 				fs.writeFileSync(this.filePath, "{}", { mode: 0o600 });
 			}
 		} catch {
-			// race, ignore
+			/* file may appear between existsSync and write */
 		}
 	}
 
 	private readData(): Record<string, Credential> {
-		try {
-			return JSON.parse(fs.readFileSync(this.filePath, "utf8"));
-		} catch {
-			return {};
-		}
+		return readJsonFileWithCorruptBackup<Record<string, Credential>>(this.filePath, {});
 	}
 
 	private writeData(data: Record<string, Credential>): void {
-		// mode 0o600：密钥文件不给同组/其他用户读权限。
 		writeJsonFile(this.filePath, data, 2, 0o600);
 	}
 
