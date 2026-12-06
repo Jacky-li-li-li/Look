@@ -42,8 +42,8 @@ function usage() {
   control-look fill-aria --name <accessibleName> --text <text>
   control-look wait-ready [--name <accessibleName>] [--timeout ms]
   control-look assert-ax --any-of <name>[,name...]
-  control-look prove <open-settings|new-session|first-message|all> [--timeout ms]
-  control-look launch ... [--with-mock-llm]
+  control-look prove <open-settings|new-session|first-message|first-message-deepseek|all> [--timeout ms]
+  control-look launch ... [--with-mock-llm | --with-deepseek]
   control-look cleanup [--force]
 `);
 }
@@ -321,6 +321,98 @@ export function seedMockLlmHome(lookHome, baseUrl) {
 	return { provider: MOCK_PROVIDER, model: MOCK_MODEL, baseUrl };
 }
 
+
+const DEEPSEEK_PROVIDER = "deepseek";
+const DEEPSEEK_MODEL = "deepseek-flash";
+const DEEPSEEK_ENV = "DEEPSEEK_API_KEY";
+
+/** Presence check only — never returns or logs the key value. */
+export function requireDeepseekEnvKey() {
+	const v = process.env[DEEPSEEK_ENV];
+	if (typeof v !== "string" || v.trim().length === 0) {
+		throw new Error(`${DEEPSEEK_ENV} is unset or empty; refuse to invent credentials`);
+	}
+	return { envVar: DEEPSEEK_ENV, present: true, length: v.trim().length };
+}
+
+/** Seed LOOK_HOME defaults for built-in DeepSeek. Never writes the API key to disk. */
+export function seedDeepseekHome(lookHome) {
+	mkdirSync(lookHome, { recursive: true });
+	writeFileSync(
+		join(lookHome, "settings.json"),
+		JSON.stringify(
+			{
+				defaultProjectTrust: "always",
+				defaultProvider: DEEPSEEK_PROVIDER,
+				defaultModel: DEEPSEEK_MODEL,
+			},
+			null,
+			2,
+		),
+	);
+	// Leave auth.json absent/empty so the built-in provider uses DEEPSEEK_API_KEY from env.
+	return { provider: DEEPSEEK_PROVIDER, model: DEEPSEEK_MODEL, envVar: DEEPSEEK_ENV, keyOnDisk: false };
+}
+
+/** Redact any accidental key material before writing evidence files. */
+function redactSecrets(text) {
+	let out = String(text ?? "");
+	const key = process.env[DEEPSEEK_ENV];
+	if (typeof key === "string" && key.length > 0) {
+		out = out.split(key).join("[REDACTED_DEEPSEEK_API_KEY]");
+	}
+	return out;
+}
+
+function summarizeSessionJsonl(raw) {
+	const roles = [];
+	let assistantExcerpt = null;
+	let provider = null;
+	let model = null;
+	let userSeen = false;
+	let assistantSeen = false;
+	for (const line of String(raw).split("\n")) {
+		if (!line.trim()) continue;
+		let obj;
+		try {
+			obj = JSON.parse(line);
+		} catch {
+			continue;
+		}
+		if (obj.type === "model_change") {
+			provider = obj.provider || provider;
+			model = obj.modelId || model;
+		}
+		if (obj.type === "message" && obj.message?.role) {
+			roles.push(obj.message.role);
+			if (obj.message.role === "user") userSeen = true;
+			if (obj.message.role === "assistant") {
+				assistantSeen = true;
+				provider = obj.message.provider || provider;
+				model = obj.message.model || model;
+				if (!assistantExcerpt) {
+					const parts = Array.isArray(obj.message.content) ? obj.message.content : [];
+					const text = parts
+						.filter((p) => p && p.type === "text" && typeof p.text === "string")
+						.map((p) => p.text)
+						.join("");
+					assistantExcerpt = text.slice(0, 120);
+				}
+			}
+		}
+	}
+	return {
+		roles,
+		userSeen,
+		assistantSeen,
+		provider,
+		model,
+		assistantExcerpt,
+		looksLikeMock: assistantExcerpt === "verify-look first-message ok",
+	};
+}
+
+
 async function startMockLlmServer(runRoot) {
 	const stateFile = join(runRoot, "mock-llm.json");
 	const child = spawn(process.execPath, [MOCK_SCRIPT, "--state-file", stateFile], {
@@ -416,10 +508,20 @@ async function cmdLaunch(args) {
 	}
 
 	const withMockLlm = args.includes("--with-mock-llm");
+	const withDeepseek = args.includes("--with-deepseek");
+	if (withMockLlm && withDeepseek) {
+		throw new Error("launch: pass only one of --with-mock-llm or --with-deepseek");
+	}
 	let mockLlm = null;
+	let deepseek = null;
 	if (withMockLlm) {
 		mockLlm = await startMockLlmServer(paths.runRoot);
 		seedMockLlmHome(lookHome, mockLlm.baseUrl);
+	}
+	if (withDeepseek) {
+		const keyMeta = requireDeepseekEnvKey();
+		deepseek = { ...seedDeepseekHome(lookHome), keyPresent: keyMeta.present, keyLength: keyMeta.length };
+		// Key stays in process.env only; Electron/Vite inherit env. Never write auth.json.
 	}
 
 	const logFd = openSync(logPath, "a");
@@ -439,6 +541,15 @@ async function cmdLaunch(args) {
 		partial: true,
 		mockLlm: mockLlm
 			? { port: mockLlm.port, baseUrl: mockLlm.baseUrl, provider: MOCK_PROVIDER, model: MOCK_MODEL }
+			: null,
+		deepseek: deepseek
+			? {
+					provider: deepseek.provider,
+					model: deepseek.model,
+					envVar: deepseek.envVar,
+					keyOnDisk: false,
+					keyPresent: true,
+				}
 			: null,
 	};
 	// Persist early so a crashed/killed launch still leaves pids for cleanup.
@@ -948,17 +1059,9 @@ async function proveNewSession(state, timeoutMs) {
 }
 
 
-async function proveFirstMessage(state, timeoutMs) {
-	if (!state.mockLlm?.baseUrl) {
-		throw new Error(
-			"first-message requires launch --with-mock-llm (documented offline fixture). No real API keys are invented.",
-		);
-	}
-	const evidence = join(state.evidenceDir, "first-message");
-	mkdirSync(evidence, { recursive: true });
+async function driveFirstMessageUi(state, timeoutMs, { evidence, prompt }) {
 	await cmdWaitReady(["--name", "Sidebar navigation", "--timeout", String(timeoutMs)]);
 
-	// Leave settings if open.
 	const pre = await collectAx(state);
 	if (pre.names.some((n) => axNamesEqual(n, "General") || axNamesEqual(n, "Profile"))) {
 		try {
@@ -971,10 +1074,9 @@ async function proveFirstMessage(state, timeoutMs) {
 
 	const beforeFiles = countSessionJsonl(state.lookHome);
 	const before = await collectAx(state);
-	writeFileSync(join(evidence, "ax-before.json"), JSON.stringify(before.tree, null, 2));
+	writeFileSync(join(evidence, "ax-before.json"), redactSecrets(JSON.stringify(before.tree, null, 2)));
 	await captureScreenshot(state, join(evidence, "ui-before.png"));
 
-	// Ensure a live chat surface exists.
 	if (!before.names.some((n) => axNamesEqual(n, "chat input") || axNamesEqual(n, "Send"))) {
 		const clickOrder = ["Create first session", "New session"];
 		let clicked = null;
@@ -994,32 +1096,56 @@ async function proveFirstMessage(state, timeoutMs) {
 		await waitForAxAny(state, ["chat input", "Send"], timeoutMs);
 	}
 
-	const prompt = "verify-look first-message please reply briefly";
 	await cmdFillAria(["--name", "chat input", "--text", prompt]);
 	await sleep(300);
 	await cmdClickAria(["--name", "Send"]);
 
 	const started = Date.now();
 	let afterFiles = beforeFiles;
+	let summary = null;
+	// Wait until a session .jsonl exists AND (when possible) contains an assistant
+	// message. Real providers create the file before the reply finishes.
 	while (Date.now() - started < timeoutMs) {
 		afterFiles = countSessionJsonl(state.lookHome);
-		if (afterFiles.length > beforeFiles.length) break;
+		if (afterFiles.length > beforeFiles.length) {
+			const raw = readFileSync(afterFiles[afterFiles.length - 1], "utf8");
+			summary = summarizeSessionJsonl(raw);
+			if (summary.assistantSeen) break;
+		}
 		await sleep(700);
 	}
 	afterFiles = countSessionJsonl(state.lookHome);
+	if (afterFiles.length > beforeFiles.length && !summary?.assistantSeen) {
+		summary = summarizeSessionJsonl(readFileSync(afterFiles[afterFiles.length - 1], "utf8"));
+	}
 	const after = await collectAx(state);
-	writeFileSync(join(evidence, "ax-after.json"), JSON.stringify(after.tree, null, 2));
+	writeFileSync(join(evidence, "ax-after.json"), redactSecrets(JSON.stringify(after.tree, null, 2)));
 	await captureScreenshot(state, join(evidence, "ui-after.png"));
+
+	return { beforeFiles, afterFiles, after, summary };
+}
+
+async function proveFirstMessage(state, timeoutMs) {
+	if (!state.mockLlm?.baseUrl) {
+		throw new Error(
+			"first-message requires launch --with-mock-llm (documented offline fixture). No real API keys are invented.",
+		);
+	}
+	const evidence = join(state.evidenceDir, "first-message");
+	mkdirSync(evidence, { recursive: true });
+	const prompt = "verify-look first-message please reply briefly";
+	const { beforeFiles, afterFiles, after } = await driveFirstMessageUi(state, timeoutMs, { evidence, prompt });
 
 	const grew = afterFiles.length > beforeFiles.length;
 	const relative = afterFiles.map((f) => f.replace(state.lookHome + "/", ""));
-	// Copy one jsonl into evidence for the PR artifact trail.
 	let copied = null;
+	let summary = null;
 	if (grew) {
 		const src = afterFiles[afterFiles.length - 1];
-		const dest = join(evidence, "session.jsonl");
-		writeFileSync(dest, readFileSync(src));
+		const raw = redactSecrets(readFileSync(src, "utf8"));
+		writeFileSync(join(evidence, "session.jsonl"), raw);
 		copied = "session.jsonl";
+		summary = summarizeSessionJsonl(raw);
 	}
 	const proof = {
 		feature: "first-message",
@@ -1030,6 +1156,7 @@ async function proveFirstMessage(state, timeoutMs) {
 		sessionJsonlAfter: afterFiles.length,
 		sessionFilesAfter: relative,
 		copiedEvidence: copied,
+		sessionSummary: summary,
 		note: "Uses launch --with-mock-llm fixture (local OpenAI-compatible server + custom provider). Not a real user API key.",
 		evidenceDir: evidence,
 	};
@@ -1042,11 +1169,84 @@ async function proveFirstMessage(state, timeoutMs) {
 	return proof;
 }
 
+async function proveFirstMessageDeepseek(state, timeoutMs) {
+	if (!state.deepseek?.provider) {
+		throw new Error("first-message-deepseek requires launch --with-deepseek");
+	}
+	// Re-check presence only; never log the value.
+	requireDeepseekEnvKey();
+
+	const evidence = join(state.evidenceDir, "first-message-deepseek");
+	mkdirSync(evidence, { recursive: true });
+	const prompt = "Reply with exactly: deepseek-verify-ok";
+	const { beforeFiles, afterFiles, after } = await driveFirstMessageUi(state, timeoutMs, { evidence, prompt });
+
+	const grew = afterFiles.length > beforeFiles.length;
+	const relative = afterFiles.map((f) => f.replace(state.lookHome + "/", ""));
+	let copied = null;
+	let summary = null;
+	let failureClass = null;
+	if (grew) {
+		const src = afterFiles[afterFiles.length - 1];
+		const raw = redactSecrets(readFileSync(src, "utf8"));
+		writeFileSync(join(evidence, "session.jsonl"), raw);
+		copied = "session.jsonl";
+		summary = summarizeSessionJsonl(raw);
+	} else {
+		failureClass = "no-session-jsonl";
+	}
+
+	const providerOk = summary?.provider === DEEPSEEK_PROVIDER;
+	const notMock = summary && !summary.looksLikeMock;
+	const ok = Boolean(grew && summary?.userSeen && summary?.assistantSeen && providerOk && notMock);
+
+	if (grew && summary && !summary.assistantSeen) failureClass = failureClass || "no-assistant-message";
+	if (grew && summary && !summary.userSeen) failureClass = failureClass || "no-user-message";
+	if (grew && summary && !providerOk) failureClass = failureClass || "provider-not-deepseek";
+	if (grew && summary?.looksLikeMock) failureClass = failureClass || "mock-reply-detected";
+
+	const proof = {
+		feature: "first-message-deepseek",
+		ok,
+		prompt,
+		deepseek: state.deepseek,
+		sessionJsonlBefore: beforeFiles.length,
+		sessionJsonlAfter: afterFiles.length,
+		sessionFilesAfter: relative,
+		copiedEvidence: copied,
+		sessionSummary: summary
+			? {
+					roles: summary.roles,
+					userSeen: summary.userSeen,
+					assistantSeen: summary.assistantSeen,
+					provider: summary.provider,
+					model: summary.model,
+					assistantExcerpt: summary.assistantExcerpt,
+				}
+			: null,
+		failureClass,
+		note: "Built-in deepseek provider; DEEPSEEK_API_KEY via env into disposable LOOK_HOME (key never written to disk or evidence).",
+		evidenceDir: evidence,
+	};
+	writeFileSync(join(evidence, "proof.json"), redactSecrets(JSON.stringify(proof, null, 2)));
+	if (!ok) {
+		throw new Error(
+			redactSecrets(
+				`first-message-deepseek failed class=${failureClass || "unknown"}; sampleAX=${JSON.stringify(after.names.slice(0, 40))}`,
+			),
+		);
+	}
+	return proof;
+}
+
 
 async function cmdProve(args) {
 	const feature = args[0];
-	if (!feature || !["open-settings", "new-session", "first-message", "all"].includes(feature)) {
-		throw new Error("prove requires <open-settings|new-session|first-message|all>");
+	if (
+		!feature ||
+		!["open-settings", "new-session", "first-message", "first-message-deepseek", "all"].includes(feature)
+	) {
+		throw new Error("prove requires <open-settings|new-session|first-message|first-message-deepseek|all>");
 	}
 	const timeoutMs = Number(argValue(args, "--timeout") || 90_000);
 	const state = loadState();
@@ -1059,6 +1259,10 @@ async function cmdProve(args) {
 	}
 	if (feature === "first-message" || feature === "all") {
 		results.push(await proveFirstMessage(state, timeoutMs));
+	}
+	// DeepSeek is opt-in (needs DEEPSEEK_API_KEY + network); not part of `all`.
+	if (feature === "first-message-deepseek") {
+		results.push(await proveFirstMessageDeepseek(state, Math.max(timeoutMs, 180_000)));
 	}
 	console.log(JSON.stringify({ ok: true, results }, null, 2));
 }
