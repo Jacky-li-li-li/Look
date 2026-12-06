@@ -1,5 +1,5 @@
 // 第三方 IDE MCP 配置需显式同意 + 项目配置 fail-closed + 老用户一次性迁移
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -26,7 +26,7 @@ beforeEach(async () => {
 
 afterEach(async () => {
 	vi.unstubAllEnvs();
-	vi.spyOn(console, "log").mockRestore();
+	vi.restoreAllMocks();
 	for (const d of [lookHome, fakeHome, cwd]) await rm(d, { recursive: true, force: true });
 });
 
@@ -104,5 +104,69 @@ describe("project-level .look/mcp.json is fail-closed", () => {
 		vi.spyOn(manager, "startEnabled").mockResolvedValue({ started: [], failed: [] });
 		await manager.prewarmProject("p", cwd);
 		expect(configsOf(manager, "p").some((c) => c.name === "projTool")).toBe(false);
+	});
+});
+
+function corruptBackups(dir: string, base: string): string[] {
+	return readdirSync(dir).filter((name) => name.startsWith(`${base}.corrupt-`));
+}
+
+describe("migrateDiscoveryConsent backs up illegal or unparsable mcp.json", () => {
+	const marker = () => join(lookHome, "mcp-discovery-consent.json");
+	const userConfig = () => join(lookHome, "mcp.json");
+
+	it.each([
+		["array root", "[]"],
+		["null root", "null"],
+		["non-object root", "42"],
+		["mcpServers array", JSON.stringify({ mcpServers: [] })],
+		["mcpServers null", JSON.stringify({ mcpServers: null })],
+		["servers array", JSON.stringify({ servers: [] })],
+	])(
+		"illegal shape (%s): backups, does not overwrite the original, and does not write the marker",
+		async (_label, contents) => {
+			vi.spyOn(console, "warn").mockImplementation(() => {});
+			vi.spyOn(console, "log").mockImplementation(() => {});
+			const path = userConfig();
+			writeFileSync(path, contents);
+			expect(existsSync(marker())).toBe(false);
+			const manager = await newManager({ hadPriorUserData: () => true });
+			await manager.loadConfig("p", cwd, { loadProjectConfig: false });
+			const backups = corruptBackups(lookHome, "mcp.json");
+			expect(backups.length).toBe(1);
+			expect(readFileSync(join(lookHome, backups[0]!), "utf8")).toBe(contents);
+			// backupCorruptFile renames the original; grandfathering must not rewrite it.
+			expect(existsSync(path)).toBe(false);
+			expect(existsSync(marker())).toBe(false);
+		},
+	);
+
+	it("parse failure: backups, does not overwrite the original, and does not write the marker", async () => {
+		vi.spyOn(console, "warn").mockImplementation(() => {});
+		vi.spyOn(console, "log").mockImplementation(() => {});
+		const path = userConfig();
+		const contents = "{ not json";
+		writeFileSync(path, contents);
+		expect(existsSync(marker())).toBe(false);
+		const manager = await newManager({ hadPriorUserData: () => true });
+		await manager.loadConfig("p", cwd, { loadProjectConfig: false });
+		const backups = corruptBackups(lookHome, "mcp.json");
+		expect(backups.length).toBe(1);
+		expect(readFileSync(join(lookHome, backups[0]!), "utf8")).toBe(contents);
+		expect(existsSync(path)).toBe(false);
+		expect(existsSync(marker())).toBe(false);
+	});
+
+	it("legal empty { mcpServers: {} } is not backed up and can still be grandfathered", async () => {
+		vi.spyOn(console, "log").mockImplementation(() => {});
+		const path = userConfig();
+		writeFileSync(path, JSON.stringify({ mcpServers: {} }));
+		expect(existsSync(marker())).toBe(false);
+		const manager = await newManager({ hadPriorUserData: () => true });
+		await manager.loadConfig("p", cwd, { loadProjectConfig: false });
+		expect(corruptBackups(lookHome, "mcp.json")).toEqual([]);
+		expect(existsSync(marker())).toBe(true);
+		const userCfg = JSON.parse(readFileSync(path, "utf8"));
+		expect(userCfg.mcpServers.cursorTool).toMatchObject({ command: "node", enabled: true });
 	});
 });
