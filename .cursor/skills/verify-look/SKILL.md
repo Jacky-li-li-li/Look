@@ -21,6 +21,7 @@ What it does:
 - Isolates Chromium / Electron `userData` under `.cursor/skills/verify-look/artifacts/runs/<run-id>/electron-user-data` via `--user-data-dir` **before** the app entry. `requestSingleInstanceLock` keys off `userData`, not `LOOK_HOME` — without this switch a verify launch fights or pollutes the real Look app’s profile and single-instance lock.
 - Starts Vite on **5174** (`npm run dev:renderer --workspace=@look/electron`).
 - Builds main if `apps/electron/dist/src/main/index.js` is missing, then starts Electron with Chromium switches **before** the app entry (`--remote-debugging-port=9222 --user-data-dir=… --disable-dev-shm-usage --no-sandbox …`) plus `SANDBOX_GPU_WORKAROUND=1`. Switches after the entry are ignored by Chromium and the renderer will die on broken `/dev/shm`.
+- Optional `--with-mock-llm`: starts `mock-openai-completions.mjs`, seeds `custom-providers.json` + `settings.json` (`verify-mock`/`verify-1`) for offline first-message proofs. No real API keys.
 - Writes `.cursor/skills/verify-look/artifacts/runs/active-run.json` early (partial, with pids as they appear). A failed launch SIGTERM/SIGKILL’s recorded pids and clears the pointer; if the harness itself is killed mid-launch, `cleanup` (or `cleanup --force`) still reaps from the partial state.
 
 Ready means: Vite answers on 5174 **and** CDP `/json/version` answers **and** a page target exists. After launch, run `wait-ready` before driving — the first paint can lag behind CDP. Headless Linux needs a display: start `Xvfb :99` (or `xvfb-run`) and export `DISPLAY` **before** launch so Electron keeps the display after the launch process exits.
@@ -84,12 +85,14 @@ SIGTERM then SIGKILL only the pids recorded in `active-run.json` (including part
 | `ax-tree` | Dump Accessibility.getFullAXTree to a file |
 | `screenshot` | PNG via Page.captureScreenshot |
 | `click-aria --name` | Click the AX node with that accessible name |
+| `fill-aria --name --text` | Fill an AX textbox (contenteditable chat input included) |
 | `wait-ready` | Poll until DOM complete and an AX name (default `Sidebar navigation`) appears |
 | `assert-ax --any-of` | Fail unless one of the named AX labels is present |
-| `prove <feature\|all>` | Drive open-settings and/or new-session with before/after evidence + proof.json |
+| `prove <feature\|all>` | Drive open-settings, new-session, and/or first-message with before/after evidence + proof.json |
+| `launch … --with-mock-llm` | Also start a local OpenAI-compatible mock and seed LOOK_HOME custom provider (fixture; not a real key) |
 | `eval` / `cdp` | Low-level Runtime / raw CDP |
 | `cleanup [--force]` | Stop this run’s processes; keep evidence |
 
 ## Feature map
 
-See [`features/README.md`](features/README.md). Seeded journeys: shell chrome, open settings, new session. Expand with `/maintain-verification-skill` as the UI changes.
+See [`features/README.md`](features/README.md). Seeded journeys: shell chrome, open settings, new session, first message (`--with-mock-llm`). Expand with `/maintain-verification-skill` as the UI changes.

@@ -39,9 +39,11 @@ function usage() {
   control-look ax-tree [--path <file>]
   control-look screenshot [--path <file>]
   control-look click-aria --name <accessibleName>
+  control-look fill-aria --name <accessibleName> --text <text>
   control-look wait-ready [--name <accessibleName>] [--timeout ms]
   control-look assert-ax --any-of <name>[,name...]
-  control-look prove <open-settings|new-session|all> [--timeout ms]
+  control-look prove <open-settings|new-session|first-message|all> [--timeout ms]
+  control-look launch ... [--with-mock-llm]
   control-look cleanup [--force]
 `);
 }
@@ -247,8 +249,9 @@ function readSessionDraftCount(lookHome) {
 }
 
 function countSessionJsonl(lookHome) {
-	const roots = [join(lookHome, "projects"), join(lookHome, "workspaces"), lookHome];
+	// Walk LOOK_HOME once (covers workspaces/ and projects/); dedupe paths.
 	const found = [];
+	const seen = new Set();
 	const walk = (dir, depth = 0) => {
 		if (depth > 8 || !existsSync(dir)) return;
 		let entries;
@@ -263,13 +266,92 @@ function countSessionJsonl(lookHome) {
 				if (ent.name === "node_modules" || ent.name.startsWith(".")) continue;
 				walk(full, depth + 1);
 			} else if (ent.isFile() && ent.name.endsWith(".jsonl")) {
+				if (seen.has(full)) continue;
+				seen.add(full);
 				found.push(full);
 			}
 		}
 	};
-	for (const root of roots) walk(root);
+	walk(lookHome);
 	return found;
 }
+
+
+const MOCK_PROVIDER = "verify-mock";
+const MOCK_MODEL = "verify-1";
+const MOCK_SCRIPT = join(__dirname, "mock-openai-completions.mjs");
+
+export function seedMockLlmHome(lookHome, baseUrl) {
+	mkdirSync(lookHome, { recursive: true });
+	const providers = {
+		providers: [
+			{
+				name: MOCK_PROVIDER,
+				baseUrl,
+				api: "openai-completions",
+				apiKey: "sk-verify-fixture-not-a-real-key",
+				models: [
+					{
+						id: MOCK_MODEL,
+						name: "Verify Mock",
+						reasoning: false,
+						input: ["text"],
+						contextWindow: 128000,
+						maxTokens: 1024,
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+					},
+				],
+			},
+		],
+	};
+	writeFileSync(join(lookHome, "custom-providers.json"), JSON.stringify(providers, null, 2));
+	// SDK SettingsManager fields + nightly-style trust so project prompts do not block.
+	writeFileSync(
+		join(lookHome, "settings.json"),
+		JSON.stringify(
+			{
+				defaultProjectTrust: "always",
+				defaultProvider: MOCK_PROVIDER,
+				defaultModel: MOCK_MODEL,
+			},
+			null,
+			2,
+		),
+	);
+	return { provider: MOCK_PROVIDER, model: MOCK_MODEL, baseUrl };
+}
+
+async function startMockLlmServer(runRoot) {
+	const stateFile = join(runRoot, "mock-llm.json");
+	const child = spawn(process.execPath, [MOCK_SCRIPT, "--state-file", stateFile], {
+		cwd: REPO_ROOT,
+		stdio: ["ignore", "ignore", "ignore"],
+		detached: true,
+	});
+	child.unref();
+	const started = Date.now();
+	while (Date.now() - started < 10_000) {
+		if (existsSync(stateFile)) {
+			const info = JSON.parse(readFileSync(stateFile, "utf8"));
+			if (info.port) {
+				await waitHttp(`http://127.0.0.1:${info.port}/health`, { timeoutMs: 5_000 });
+				return { ...info, pid: child.pid, stateFile };
+			}
+		}
+		await sleep(50);
+	}
+	try {
+		process.kill(-child.pid, "SIGTERM");
+	} catch {
+		try {
+			process.kill(child.pid, "SIGTERM");
+		} catch {
+			/* */
+		}
+	}
+	throw new Error(`mock-openai-completions failed to write ${stateFile}`);
+}
+
 
 async function withCdpSession(port, fn) {
 	const pages = await listPages(port);
@@ -333,8 +415,16 @@ async function cmdLaunch(args) {
 		throw new Error(`active run already exists at ${STATE_PATH}; run cleanup first`);
 	}
 
+	const withMockLlm = args.includes("--with-mock-llm");
+	let mockLlm = null;
+	if (withMockLlm) {
+		mockLlm = await startMockLlmServer(paths.runRoot);
+		seedMockLlmHome(lookHome, mockLlm.baseUrl);
+	}
+
 	const logFd = openSync(logPath, "a");
 	const pids = {};
+	if (mockLlm?.pid) pids.mockLlm = mockLlm.pid;
 	const state = {
 		runId,
 		lookHome,
@@ -347,6 +437,9 @@ async function cmdLaunch(args) {
 		repoRoot: REPO_ROOT,
 		logPath,
 		partial: true,
+		mockLlm: mockLlm
+			? { port: mockLlm.port, baseUrl: mockLlm.baseUrl, provider: MOCK_PROVIDER, model: MOCK_MODEL }
+			: null,
 	};
 	// Persist early so a crashed/killed launch still leaves pids for cleanup.
 	saveState(state);
@@ -596,6 +689,56 @@ async function cmdClickAria(args) {
 	console.log(JSON.stringify({ ok: true, ...result }, null, 2));
 }
 
+
+async function cmdFillAria(args) {
+	const state = loadState();
+	const name = argValue(args, "--name");
+	const text = argValue(args, "--text");
+	if (!name) throw new Error("fill-aria requires --name");
+	if (text === undefined) throw new Error("fill-aria requires --text");
+	const result = await withCdpSession(state.cdpPort, async ({ send }) => {
+		await send("Accessibility.enable");
+		await send("DOM.enable");
+		await send("Runtime.enable");
+		const tree = await send("Accessibility.getFullAXTree");
+		const matches = (tree.nodes || []).filter((n) => axNamesEqual(axName(n), name) && n.backendDOMNodeId);
+		const node = matches[0];
+		if (!node) {
+			throw new Error(`no AX node named ${JSON.stringify(name)}; sample=${JSON.stringify(axTreeNames(tree).slice(0, 40))}`);
+		}
+		const resolved = await send("DOM.resolveNode", { backendNodeId: node.backendDOMNodeId });
+		const objectId = resolved.object?.objectId;
+		if (!objectId) throw new Error("DOM.resolveNode returned no objectId");
+		await send("DOM.focus", { backendNodeId: node.backendDOMNodeId });
+		await send("Runtime.callFunctionOn", {
+			objectId,
+			functionDeclaration: `function (value) {
+				const el = this;
+				el.focus();
+				// contenteditable chat input listens for input events
+				if (el.isContentEditable) {
+					el.textContent = "";
+					el.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "deleteContentBackward" }));
+					el.textContent = value;
+					el.dispatchEvent(new InputEvent("input", { bubbles: true, data: value, inputType: "insertText" }));
+				} else if ("value" in el) {
+					el.value = value;
+					el.dispatchEvent(new Event("input", { bubbles: true }));
+				} else {
+					el.textContent = value;
+					el.dispatchEvent(new Event("input", { bubbles: true }));
+				}
+				return el.isContentEditable ? "contenteditable" : el.tagName;
+			}`,
+			arguments: [{ value: text }],
+			returnByValue: true,
+		});
+		return { filled: name, chars: text.length };
+	});
+	console.log(JSON.stringify({ ok: true, ...result }, null, 2));
+}
+
+
 async function cmdWaitReady(args) {
 	const state = loadState();
 	const name = argValue(args, "--name") || "Sidebar navigation";
@@ -805,10 +948,106 @@ async function proveNewSession(state, timeoutMs) {
 	return proof;
 }
 
+
+async function proveFirstMessage(state, timeoutMs) {
+	if (!state.mockLlm?.baseUrl) {
+		throw new Error(
+			"first-message requires launch --with-mock-llm (documented offline fixture). No real API keys are invented.",
+		);
+	}
+	const evidence = join(state.evidenceDir, "first-message");
+	mkdirSync(evidence, { recursive: true });
+	await cmdWaitReady(["--name", "Sidebar navigation", "--timeout", String(timeoutMs)]);
+
+	// Leave settings if open.
+	const pre = await collectAx(state);
+	if (pre.names.some((n) => axNamesEqual(n, "General") || axNamesEqual(n, "Profile"))) {
+		try {
+			await cmdClickAria(["--name", "Back"]);
+			await sleep(400);
+		} catch {
+			/* */
+		}
+	}
+
+	const beforeFiles = countSessionJsonl(state.lookHome);
+	const before = await collectAx(state);
+	writeFileSync(join(evidence, "ax-before.json"), JSON.stringify(before.tree, null, 2));
+	await captureScreenshot(state, join(evidence, "ui-before.png"));
+
+	// Ensure a live chat surface exists.
+	if (!before.names.some((n) => axNamesEqual(n, "chat input") || axNamesEqual(n, "Send"))) {
+		const clickOrder = ["Create first session", "New session"];
+		let clicked = null;
+		for (const label of clickOrder) {
+			if (!before.names.some((n) => axNamesEqual(n, label))) continue;
+			try {
+				await cmdClickAria(["--name", label]);
+				clicked = label;
+				break;
+			} catch {
+				/* */
+			}
+		}
+		if (!clicked) {
+			throw new Error(`first-message: no session entry point; sample=${JSON.stringify(before.names.slice(0, 40))}`);
+		}
+		await waitForAxAny(state, ["chat input", "Send"], timeoutMs);
+	}
+
+	const prompt = "verify-look first-message please reply briefly";
+	await cmdFillAria(["--name", "chat input", "--text", prompt]);
+	await sleep(300);
+	await cmdClickAria(["--name", "Send"]);
+
+	const started = Date.now();
+	let afterFiles = beforeFiles;
+	while (Date.now() - started < timeoutMs) {
+		afterFiles = countSessionJsonl(state.lookHome);
+		if (afterFiles.length > beforeFiles.length) break;
+		await sleep(700);
+	}
+	afterFiles = countSessionJsonl(state.lookHome);
+	const after = await collectAx(state);
+	writeFileSync(join(evidence, "ax-after.json"), JSON.stringify(after.tree, null, 2));
+	await captureScreenshot(state, join(evidence, "ui-after.png"));
+
+	const grew = afterFiles.length > beforeFiles.length;
+	const relative = afterFiles.map((f) => f.replace(state.lookHome + "/", ""));
+	// Copy one jsonl into evidence for the PR artifact trail.
+	let copied = null;
+	if (grew) {
+		const src = afterFiles[afterFiles.length - 1];
+		const dest = join(evidence, "session.jsonl");
+		writeFileSync(dest, readFileSync(src));
+		copied = "session.jsonl";
+	}
+	const proof = {
+		feature: "first-message",
+		ok: grew,
+		prompt,
+		mockLlm: state.mockLlm,
+		sessionJsonlBefore: beforeFiles.length,
+		sessionJsonlAfter: afterFiles.length,
+		sessionFilesAfter: relative,
+		copiedEvidence: copied,
+		note: "Uses launch --with-mock-llm fixture (local OpenAI-compatible server + custom provider). Not a real user API key.",
+		evidenceDir: evidence,
+	};
+	writeFileSync(join(evidence, "proof.json"), JSON.stringify(proof, null, 2));
+	if (!grew) {
+		throw new Error(
+			`first-message: no .jsonl written under LOOK_HOME after Send; sampleAX=${JSON.stringify(after.names.slice(0, 50))}`,
+		);
+	}
+	return proof;
+}
+
+
 async function cmdProve(args) {
 	const feature = args[0];
-	if (!feature || !["open-settings", "new-session", "all"].includes(feature)) {
-		throw new Error("prove requires <open-settings|new-session|all>");
+	if (!feature || !["open-settings", "new-session", "first-message", "all"].includes(feature)) {
+		throw new Error("prove requires <open-settings|new-session|first-message|all>");
 	}
 	const timeoutMs = Number(argValue(args, "--timeout") || 90_000);
 	const state = loadState();
@@ -818,6 +1057,9 @@ async function cmdProve(args) {
 	}
 	if (feature === "new-session" || feature === "all") {
 		results.push(await proveNewSession(state, timeoutMs));
+	}
+	if (feature === "first-message" || feature === "all") {
+		results.push(await proveFirstMessage(state, timeoutMs));
 	}
 	console.log(JSON.stringify({ ok: true, results }, null, 2));
 }
@@ -873,6 +1115,7 @@ export async function main(argv = process.argv.slice(2)) {
 		"ax-tree": () => cmdAxTree(rest),
 		screenshot: () => cmdScreenshot(rest),
 		"click-aria": () => cmdClickAria(rest),
+		"fill-aria": () => cmdFillAria(rest),
 		"wait-ready": () => cmdWaitReady(rest),
 		"assert-ax": () => cmdAssertAx(rest),
 		prove: () => cmdProve(rest),
