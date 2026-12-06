@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { Credential, CredentialInfo, CredentialStore } from "@earendil-works/pi-ai";
 import { safeStorage } from "electron";
-import { readJsonFileWithCorruptBackup, writeJsonFile } from "../utils/atomic-writer.js";
+import { backupCorruptFile, readJsonFileWithCorruptBackup, writeJsonFile } from "../utils/atomic-writer.js";
 import { notePlaintextFallback } from "./secret-storage-status.js";
 
 const ENCRYPTED_PREFIX = "enc:";
@@ -83,7 +83,17 @@ export class EncryptedCredentialStore implements CredentialStore {
 	}
 
 	private readData(): Record<string, Credential> {
-		return readJsonFileWithCorruptBackup<Record<string, Credential>>(this.filePath, {});
+		const parsed = readJsonFileWithCorruptBackup<unknown>(this.filePath, {});
+		// Parse success is not enough: `null` / `[]` / non-object must also be
+		// backed up, or the next modify/delete destroys the only copy.
+		if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+			return parsed as Record<string, Credential>;
+		}
+		if (fs.existsSync(this.filePath)) {
+			const backupPath = backupCorruptFile(this.filePath);
+			console.error(`[Look] auth.json has unexpected shape${backupPath ? ` (backup: ${backupPath})` : ""}`);
+		}
+		return {};
 	}
 
 	private writeData(data: Record<string, Credential>): void {

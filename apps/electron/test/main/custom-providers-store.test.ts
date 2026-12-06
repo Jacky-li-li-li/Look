@@ -88,11 +88,47 @@ describe("CustomProvidersStore", () => {
 		expect(store.list()).toEqual([]);
 	});
 
-	// ── Test 3: load tolerates missing "providers" key ──
-	it("load() tolerates file without providers array", () => {
-		writeFile(filePath, { other: "stuff" });
+	// ── Test 3: illegal shapes are backed up (same class as projects.json) ──
+	it.each([
+		["empty object", {}],
+		["providers is a string", { providers: "nope" }],
+		["missing providers", { other: "stuff" }],
+		["providers is an object", { providers: { id: "x" } }],
+	])("load() backs up %s before skipping", (_label, contents) => {
+		const original = JSON.stringify(contents, null, 2);
+		fs.mkdirSync(path.dirname(filePath), { recursive: true });
+		fs.writeFileSync(filePath, original);
+		const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
 		expect(() => store.load()).not.toThrow();
+		warnSpy.mockRestore();
+		const backups = fs.readdirSync(dir).filter((name) => name.startsWith("custom-providers.json.corrupt-"));
+		expect(backups).toHaveLength(1);
+		expect(fs.readFileSync(path.join(dir, backups[0]!), "utf8")).toBe(original);
+		expect(fs.existsSync(filePath)).toBe(false);
 		expect(store.list()).toEqual([]);
+	});
+
+	it("load() does not backup a valid empty providers array", () => {
+		writeFile(filePath, { providers: [] });
+		expect(() => store.load()).not.toThrow();
+		expect(fs.readdirSync(dir).filter((name) => name.startsWith("custom-providers.json.corrupt-"))).toEqual([]);
+		expect(fs.existsSync(filePath)).toBe(true);
+		expect(store.list()).toEqual([]);
+	});
+
+	it("add() after illegal shape backs up before writing (no silent overwrite)", () => {
+		const original = JSON.stringify({ providers: "nope", leakedKey: "sk-secret" }, null, 2);
+		fs.mkdirSync(path.dirname(filePath), { recursive: true });
+		fs.writeFileSync(filePath, original);
+		const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+		store.add(sampleProvider("recovered"));
+		warnSpy.mockRestore();
+		const backups = fs.readdirSync(dir).filter((name) => name.startsWith("custom-providers.json.corrupt-"));
+		expect(backups).toHaveLength(1);
+		expect(fs.readFileSync(path.join(dir, backups[0]!), "utf8")).toBe(original);
+		const list = store.list();
+		expect(list).toHaveLength(1);
+		expect(list[0].name).toBe("recovered");
 	});
 
 	// ── Test 4: load skips invalid entries, registers valid ones ──
