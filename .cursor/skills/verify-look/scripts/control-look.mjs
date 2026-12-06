@@ -13,6 +13,7 @@ import {
 	openSync,
 	closeSync,
 	realpathSync,
+	readdirSync,
 } from "node:fs";
 import { join, resolve, dirname, basename, sep } from "node:path";
 import { homedir } from "node:os";
@@ -39,6 +40,8 @@ function usage() {
   control-look screenshot [--path <file>]
   control-look click-aria --name <accessibleName>
   control-look wait-ready [--name <accessibleName>] [--timeout ms]
+  control-look assert-ax --any-of <name>[,name...]
+  control-look prove <open-settings|new-session|all> [--timeout ms]
   control-look cleanup [--force]
 `);
 }
@@ -214,6 +217,58 @@ function axName(node) {
 	if (typeof n === "string") return n;
 	if (n && typeof n.value === "string") return n.value;
 	return "";
+}
+
+/** CSS text-transform:uppercase can make AX names differ only by case. */
+export function axNamesEqual(a, b) {
+	return String(a).localeCompare(String(b), undefined, { sensitivity: "accent" }) === 0;
+}
+
+export function axTreeNames(tree) {
+	return (tree.nodes || []).map((n) => axName(n)).filter(Boolean);
+}
+
+export function axTreeHasAnyName(tree, candidates) {
+	const names = axTreeNames(tree);
+	return candidates.some((want) => names.some((got) => axNamesEqual(got, want)));
+}
+
+
+function readSessionDraftCount(lookHome) {
+	const path = join(lookHome, "session-drafts.json");
+	if (!existsSync(path)) return { count: 0, entries: [] };
+	try {
+		const data = JSON.parse(readFileSync(path, "utf8"));
+		const entries = Array.isArray(data?.entries) ? data.entries : [];
+		return { count: entries.length, entries };
+	} catch {
+		return { count: 0, entries: [], corrupt: true };
+	}
+}
+
+function countSessionJsonl(lookHome) {
+	const roots = [join(lookHome, "projects"), join(lookHome, "workspaces"), lookHome];
+	const found = [];
+	const walk = (dir, depth = 0) => {
+		if (depth > 8 || !existsSync(dir)) return;
+		let entries;
+		try {
+			entries = readdirSync(dir, { withFileTypes: true });
+		} catch {
+			return;
+		}
+		for (const ent of entries) {
+			const full = join(dir, ent.name);
+			if (ent.isDirectory()) {
+				if (ent.name === "node_modules" || ent.name.startsWith(".")) continue;
+				walk(full, depth + 1);
+			} else if (ent.isFile() && ent.name.endsWith(".jsonl")) {
+				found.push(full);
+			}
+		}
+	};
+	for (const root of roots) walk(root);
+	return found;
 }
 
 async function withCdpSession(port, fn) {
@@ -511,12 +566,13 @@ async function cmdClickAria(args) {
 		await send("DOM.enable");
 		await send("Runtime.enable");
 		const tree = await send("Accessibility.getFullAXTree");
-		const node = (tree.nodes || []).find((n) => axName(n) === name);
+		const matches = (tree.nodes || []).filter((n) => axNamesEqual(axName(n), name) && n.backendDOMNodeId);
+		const preferredRoles = new Set(["button", "link", "tab", "menuitem"]);
+		const node =
+			matches.find((n) => preferredRoles.has(String(n.role?.value || n.role || "").toLowerCase())) ||
+			matches[0];
 		if (!node) {
-			const sample = (tree.nodes || [])
-				.map((n) => axName(n))
-				.filter(Boolean)
-				.slice(0, 40);
+			const sample = axTreeNames(tree).slice(0, 40);
 			throw new Error(`no AX node named ${JSON.stringify(name)}; sample names: ${JSON.stringify(sample)}`);
 		}
 		const backendId = node.backendDOMNodeId;
@@ -524,9 +580,16 @@ async function cmdClickAria(args) {
 		const resolved = await send("DOM.resolveNode", { backendNodeId: backendId });
 		const objectId = resolved.object?.objectId;
 		if (!objectId) throw new Error("DOM.resolveNode returned no objectId");
+		// Nested label spans (e.g. CSS-uppercased "SETTINGS") are not the
+		// interactive control — walk to the closest button/link first.
 		await send("Runtime.callFunctionOn", {
 			objectId,
-			functionDeclaration: "function () { this.click(); }",
+			functionDeclaration: `function () {
+				const el = this.closest && (this.closest("button, [role=button], a, [role=link], [role=tab]") || this);
+				el.click();
+				return el.tagName || el.getAttribute("role") || "unknown";
+			}`,
+			returnByValue: true,
 		});
 		return { clicked: name, backendDOMNodeId: backendId };
 	});
@@ -550,11 +613,11 @@ async function cmdWaitReady(args) {
 					returnByValue: true,
 				});
 				const tree = await send("Accessibility.getFullAXTree");
-				const names = (tree.nodes || []).map((n) => axName(n)).filter(Boolean);
+				const names = axTreeNames(tree);
 				return {
 					domReady: Boolean(ready.result?.value),
 					names,
-					hasTarget: names.includes(name),
+					hasTarget: names.some((got) => axNamesEqual(got, name)),
 					nodeCount: (tree.nodes || []).length,
 				};
 			});
@@ -570,6 +633,195 @@ async function cmdWaitReady(args) {
 	}
 	throw new Error(`wait-ready timeout for AX name ${JSON.stringify(name)}; last=${lastCount}`);
 }
+
+
+async function collectAx(state) {
+	return withCdpSession(state.cdpPort, async ({ send }) => {
+		await send("Accessibility.enable");
+		const tree = await send("Accessibility.getFullAXTree");
+		return { tree, names: axTreeNames(tree) };
+	});
+}
+
+async function captureScreenshot(state, outPath) {
+	const result = await withCdpSession(state.cdpPort, async ({ send }) => {
+		await send("Page.enable");
+		return send("Page.captureScreenshot", { format: "png" });
+	});
+	mkdirSync(join(outPath, ".."), { recursive: true });
+	writeFileSync(outPath, Buffer.from(result.data, "base64"));
+	return outPath;
+}
+
+async function cmdAssertAx(args) {
+	const state = loadState();
+	const raw = argValue(args, "--any-of");
+	if (!raw) throw new Error("assert-ax requires --any-of <name>[,name...]");
+	const candidates = raw.split(",").map((s) => s.trim()).filter(Boolean);
+	const { tree, names } = await collectAx(state);
+	const ok = axTreeHasAnyName(tree, candidates);
+	console.log(JSON.stringify({ ok, candidates, matched: names.filter((n) => candidates.some((c) => axNamesEqual(c, n))) }, null, 2));
+	if (!ok) {
+		throw new Error(`assert-ax failed; none of ${JSON.stringify(candidates)} in AX tree. sample=${JSON.stringify(names.slice(0, 40))}`);
+	}
+}
+
+async function waitForAxAny(state, candidates, timeoutMs) {
+	const start = Date.now();
+	let last = [];
+	while (Date.now() - start < timeoutMs) {
+		const { names } = await collectAx(state);
+		last = names;
+		if (candidates.some((want) => names.some((got) => axNamesEqual(got, want)))) {
+			return names;
+		}
+		await sleep(500);
+	}
+	throw new Error(`timeout waiting for AX any of ${JSON.stringify(candidates)}; sample=${JSON.stringify(last.slice(0, 40))}`);
+}
+
+async function proveOpenSettings(state, timeoutMs) {
+	const evidence = join(state.evidenceDir, "open-settings");
+	mkdirSync(evidence, { recursive: true });
+	await cmdWaitReady(["--name", "Sidebar navigation", "--timeout", String(timeoutMs)]);
+	const before = await collectAx(state);
+	writeFileSync(join(evidence, "ax-before.json"), JSON.stringify(before.tree, null, 2));
+	await captureScreenshot(state, join(evidence, "ui-before.png"));
+	// Footer button AX name is often "You SETTINGS" (avatar name + uppercased label).
+	let clicked = null;
+	for (const label of ["You SETTINGS", "Settings", "SETTINGS"]) {
+		try {
+			await cmdClickAria(["--name", label]);
+			clicked = label;
+			break;
+		} catch {
+			/* try next */
+		}
+	}
+	if (!clicked) throw new Error("open-settings: could not click Settings footer control");
+	const afterNames = await waitForAxAny(state, ["General", "Profile", "API Keys", "About"], timeoutMs);
+	const after = await collectAx(state);
+	writeFileSync(join(evidence, "ax-after.json"), JSON.stringify(after.tree, null, 2));
+	await captureScreenshot(state, join(evidence, "ui-after.png"));
+	const proof = {
+		feature: "open-settings",
+		ok: true,
+		clicked,
+		proofNames: afterNames.filter((n) => ["General", "Profile", "API Keys", "About"].some((c) => axNamesEqual(c, n))),
+		evidenceDir: evidence,
+	};
+	writeFileSync(join(evidence, "proof.json"), JSON.stringify(proof, null, 2));
+	return proof;
+}
+
+async function proveNewSession(state, timeoutMs) {
+	const evidence = join(state.evidenceDir, "new-session");
+	mkdirSync(evidence, { recursive: true });
+	await cmdWaitReady(["--name", "Sidebar navigation", "--timeout", String(timeoutMs)]);
+	// Leave settings if still open from a prior prove in the same run.
+	const pre = await collectAx(state);
+	if (pre.names.some((n) => axNamesEqual(n, "General") || axNamesEqual(n, "Profile"))) {
+		// Best-effort: click Back if present; otherwise proceed — Create first session may still be reachable.
+		try {
+			await cmdClickAria(["--name", "Back"]);
+			await sleep(500);
+		} catch {
+			/* ignore */
+		}
+	}
+	const beforeDrafts = readSessionDraftCount(state.lookHome);
+	const beforeFiles = countSessionJsonl(state.lookHome);
+	const before = await collectAx(state);
+	writeFileSync(join(evidence, "ax-before.json"), JSON.stringify(before.tree, null, 2));
+	await captureScreenshot(state, join(evidence, "ui-before.png"));
+
+	const clickOrder = ["Create first session", "New session"];
+	let clicked = null;
+	let lastErr = null;
+	for (const label of clickOrder) {
+		if (!before.names.some((n) => axNamesEqual(n, label))) continue;
+		try {
+			await cmdClickAria(["--name", label]);
+			clicked = label;
+			break;
+		} catch (err) {
+			lastErr = err;
+		}
+	}
+	if (!clicked) {
+		throw new Error(
+			`new-session: no clickable Create first session / New session in AX; lastErr=${lastErr}; sample=${JSON.stringify(before.names.slice(0, 40))}`,
+		);
+	}
+
+	const start = Date.now();
+	let afterDrafts = beforeDrafts;
+	let afterFiles = beforeFiles;
+	let afterNames = [];
+	while (Date.now() - start < timeoutMs) {
+		afterDrafts = readSessionDraftCount(state.lookHome);
+		afterFiles = countSessionJsonl(state.lookHome);
+		afterNames = (await collectAx(state)).names;
+		const draftGrew = afterDrafts.count > beforeDrafts.count;
+		const jsonlGrew = afterFiles.length > beforeFiles.length;
+		const uiReady =
+			afterNames.some((n) => axNamesEqual(n, "Send")) ||
+			afterNames.some((n) => axNamesEqual(n, "chat input")) ||
+			afterNames.some((n) => axNamesEqual(n, "New chat"));
+		if ((draftGrew || jsonlGrew) && uiReady) break;
+		if (draftGrew || jsonlGrew) break;
+		await sleep(700);
+	}
+	afterDrafts = readSessionDraftCount(state.lookHome);
+	afterFiles = countSessionJsonl(state.lookHome);
+	const after = await collectAx(state);
+	writeFileSync(join(evidence, "ax-after.json"), JSON.stringify(after.tree, null, 2));
+	await captureScreenshot(state, join(evidence, "ui-after.png"));
+	const draftGrew = afterDrafts.count > beforeDrafts.count;
+	const jsonlGrew = afterFiles.length > beforeFiles.length;
+	const uiReady =
+		after.names.some((n) => axNamesEqual(n, "Send")) ||
+		after.names.some((n) => axNamesEqual(n, "chat input")) ||
+		after.names.some((n) => axNamesEqual(n, "New chat"));
+	const ok = (draftGrew || jsonlGrew) && uiReady;
+	const proof = {
+		feature: "new-session",
+		ok,
+		clicked,
+		draftsBefore: beforeDrafts.count,
+		draftsAfter: afterDrafts.count,
+		sessionJsonlBefore: beforeFiles.length,
+		sessionJsonlAfter: afterFiles.length,
+		uiReady,
+		note: "New sessions are draft rows in session-drafts.json until the first persisted message writes a .jsonl",
+		evidenceDir: evidence,
+	};
+	writeFileSync(join(evidence, "proof.json"), JSON.stringify(proof, null, 2));
+	if (!ok) {
+		throw new Error(
+			`new-session: expected draft/jsonl growth and chat UI after ${JSON.stringify(clicked)}; proof=${JSON.stringify(proof)}; sampleAX=${JSON.stringify(after.names.slice(0, 50))}`,
+		);
+	}
+	return proof;
+}
+
+async function cmdProve(args) {
+	const feature = args[0];
+	if (!feature || !["open-settings", "new-session", "all"].includes(feature)) {
+		throw new Error("prove requires <open-settings|new-session|all>");
+	}
+	const timeoutMs = Number(argValue(args, "--timeout") || 90_000);
+	const state = loadState();
+	const results = [];
+	if (feature === "open-settings" || feature === "all") {
+		results.push(await proveOpenSettings(state, timeoutMs));
+	}
+	if (feature === "new-session" || feature === "all") {
+		results.push(await proveNewSession(state, timeoutMs));
+	}
+	console.log(JSON.stringify({ ok: true, results }, null, 2));
+}
+
 
 async function cmdCleanup(args = []) {
 	const force = args.includes("--force");
@@ -622,6 +874,8 @@ export async function main(argv = process.argv.slice(2)) {
 		screenshot: () => cmdScreenshot(rest),
 		"click-aria": () => cmdClickAria(rest),
 		"wait-ready": () => cmdWaitReady(rest),
+		"assert-ax": () => cmdAssertAx(rest),
+		prove: () => cmdProve(rest),
 		cleanup: () => cmdCleanup(rest),
 	};
 

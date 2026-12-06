@@ -4,7 +4,7 @@ The user opens the Settings view from the sidebar footer to manage profile and p
 
 ## Sub-features
 
-- `settings-open` reveals the settings UI from the sidebar footer control labelled `SETTINGS` (sidebar footer; title attribute may still say Settings).
+- `settings-open` reveals the settings UI from the sidebar footer control named Settings (AX may show `SETTINGS` when CSS uppercase applies).
 
 ## How to get to it (user POV)
 
@@ -14,14 +14,23 @@ The user opens the Settings view from the sidebar footer to manage profile and p
 
 Preconditions:
 
-- Shell chrome journey already passes (sidebar visible).
-- Active run passes `doctor`.
+- Active run passes `doctor` and `wait-ready --name "Sidebar navigation"`.
+- Supabase Vite env unset so LoginScreen does not replace the shell.
 
-- **Open settings.** Run `node .cursor/skills/verify-look/scripts/control-look.mjs click-aria --name "SETTINGS"`.
-- **Confirm.** Run `ax-tree` to `evidence/open-settings/ax-after.json` and `screenshot` to `evidence/open-settings/ui-after.png`. The tree or screenshot shows the settings surface (profile tab or settings chrome), not only the footer label.
-- **Proof.** Keep both artifacts after cleanup.
+One-shot proof (preferred):
+
+```bash
+node .cursor/skills/verify-look/scripts/control-look.mjs prove open-settings
+```
+
+Manual steps:
+
+- **Baseline.** `ax-tree` / `screenshot` under `evidence/open-settings/*-before.*`.
+- **Open settings.** `click-aria --name "Settings"` (case-insensitive match).
+- **Confirm.** AX includes at least one of `Profile`, `General`, `API Keys`, `About`. Capture `ax-after.json` and `ui-after.png`.
+- **Proof.** `evidence/open-settings/proof.json` with `ok: true` survives `cleanup`.
 
 ## Gotchas
 
-- Collapsed sidebar may show an icon-only control; prefer the AX name `SETTINGS` from a fresh `ax-tree` if the label drifts.
+- Footer label may appear as `SETTINGS` in the AX tree because of CSS `text-transform: uppercase`; `click-aria` matches case-insensitively.
 - Do not open settings via raw IPC (`settings:*`) — that skips the user path.

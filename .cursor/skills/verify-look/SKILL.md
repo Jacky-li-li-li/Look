@@ -85,6 +85,8 @@ SIGTERM then SIGKILL only the pids recorded in `active-run.json` (including part
 | `screenshot` | PNG via Page.captureScreenshot |
 | `click-aria --name` | Click the AX node with that accessible name |
 | `wait-ready` | Poll until DOM complete and an AX name (default `Sidebar navigation`) appears |
+| `assert-ax --any-of` | Fail unless one of the named AX labels is present |
+| `prove <feature\|all>` | Drive open-settings and/or new-session with before/after evidence + proof.json |
 | `eval` / `cdp` | Low-level Runtime / raw CDP |
 | `cleanup [--force]` | Stop this run’s processes; keep evidence |
 

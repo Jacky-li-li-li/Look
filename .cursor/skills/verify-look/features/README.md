@@ -26,6 +26,12 @@ Maintained source for verifying user-facing Look behavior. Read this index, then
 
 Each feature file: H1 + one paragraph, then exactly `Sub-features`, `How to get to it (user POV)`, `Driving it with control-look`, `Gotchas`.
 
+## One-shot proofs
+
+```bash
+node .cursor/skills/verify-look/scripts/control-look.mjs prove all
+```
+
 ## Features
 
 - [Shell chrome](./shell-chrome.md) — sidebar and main shell visible after launch.
