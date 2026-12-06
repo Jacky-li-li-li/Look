@@ -34,6 +34,7 @@ Type: rule
 
 - Look hosts a registry of live `AgentSessionRuntime` instances keyed by **pi session ID**. Each runtime owns exactly one active `AgentSession`.
 - A session ID has at most one live runtime. **Deduplicate** creation while initialization is in flight.
+- **Dispose-during-init tombstone** → if dispose times out waiting for initialization, record the session id so a late `bindRuntime` tears the runtime down instead of re-registering a deleted session (`RuntimeLifecycleCoordinator`). Enforced by `apps/electron/test/runtime-lifecycle-coordinator.test.ts` ("finishes initializing after a timed-out dispose").
 - A runtime’s **project ID and cwd are immutable** for its lifetime. Model and thinking changes are **session-scoped** and must route by session ID — never a global active-model store.
 - Persisted sidebar rows are pi session files from `SessionManager.list`. A newly created, **unsent** session is recorded in the Look-owned draft index (`session-drafts.json`, `SessionDraftIndex`) at creation — the row survives crash/restart and is recoverable even though pi has not written JSONL yet. The draft entry is pruned once the pi session file appears.
 - Independent create/resume → new `AgentSessionRuntime` via `SessionManager.create` / `SessionManager.open`. Fork → `SessionManager.open(sourceFile, sessionDir)` for a separate manager, then `createBranchedSession(entryId)`, then load that manager into a **new** runtime (never branch on the source `session.sessionManager`).
