@@ -187,18 +187,37 @@ export class MCPManager {
 		const grandfathered: string[] = [];
 		if (existingInstall) {
 			const userConfigPath = path.join(lookDir, "mcp.json");
-			let raw: { mcpServers?: Record<string, unknown> } = {};
+			let raw: Record<string, unknown> = {};
+			let servers: Record<string, unknown> = {};
 			if (existsSync(userConfigPath)) {
 				try {
-					raw = JSON.parse(await readFile(userConfigPath, "utf-8"));
+					const parsed: unknown = JSON.parse(await readFile(userConfigPath, "utf-8"));
+					// Mirror loadConfigFile: [] / null / non-object roots, and
+					// mcpServers|servers present but not a plain object, are illegal.
+					if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+						throw new Error("illegal mcp.json root shape");
+					}
+					const record = parsed as { mcpServers?: unknown; servers?: unknown };
+					// Do not coalesce with ?? before the shape check: `mcpServers: null`
+					// is illegal and must not fall through to `servers` or `{}`.
+					const rawServers =
+						record.mcpServers !== undefined
+							? record.mcpServers
+							: record.servers !== undefined
+								? record.servers
+								: {};
+					if (typeof rawServers !== "object" || rawServers === null || Array.isArray(rawServers)) {
+						throw new Error("illegal mcp.json servers shape");
+					}
+					raw = parsed as Record<string, unknown>;
+					servers = { ...(rawServers as Record<string, unknown>) };
 				} catch {
-					// 用户配置损坏：备份后不迁移、不覆盖，也不写标记，下次重试
+					// 解析失败或形状非法：备份后不迁移、不覆盖，也不写标记，下次重试
 					backupCorruptFile(userConfigPath);
 					this.discoveryMigrationChecked = false;
 					return;
 				}
 			}
-			const servers: Record<string, unknown> = { ...(raw.mcpServers ?? {}) };
 			for (const config of discovered) {
 				if (!config.enabled || config.name in servers) continue;
 				const { name: _n, _source: _s, _discoveredFrom: _d, ...rest } = config;
