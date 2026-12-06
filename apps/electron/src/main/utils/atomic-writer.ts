@@ -81,6 +81,43 @@ export function readJsonFile<T>(filePath: string, fallback: T): T {
 	}
 }
 
+/**
+ * Rename a corrupt file to `<file>.corrupt-<timestamp>` so a later save
+ * cannot silently overwrite the only copy of user data.
+ */
+export function backupCorruptFile(filePath: string): string | null {
+	const backupPath = `${filePath}.corrupt-${Date.now()}`;
+	try {
+		fs.renameSync(filePath, backupPath);
+		return backupPath;
+	} catch (error) {
+		console.error(`[Look] Failed to back up corrupt file ${filePath}:`, error);
+		return null;
+	}
+}
+
+/**
+ * Read user-data JSON. Missing file → fallback. Parse failure → backup
+ * original then fallback (so the next save does not destroy the corrupt copy).
+ * Other IO errors (EACCES, EISDIR, …) still throw.
+ */
+export function readJsonFileWithCorruptBackup<T>(filePath: string, fallback: T): T {
+	let raw: string;
+	try {
+		raw = fs.readFileSync(filePath, "utf8");
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return fallback;
+		throw error;
+	}
+	try {
+		return JSON.parse(raw) as T;
+	} catch (error) {
+		const backupPath = backupCorruptFile(filePath);
+		console.error(`[Look] Corrupt JSON at ${filePath}${backupPath ? ` (backup: ${backupPath})` : ""}:`, error);
+		return fallback;
+	}
+}
+
 export function readJsonFileOptional<T>(filePath: string): T | null {
 	try {
 		const raw = fs.readFileSync(filePath, "utf8");

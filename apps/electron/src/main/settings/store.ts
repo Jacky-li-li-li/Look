@@ -35,7 +35,7 @@ import type {
 	UserSettings,
 } from "@look/shared/types";
 import fs from "fs";
-import { writeJsonFile } from "../utils/atomic-writer.js";
+import { backupCorruptFile, writeJsonFile } from "../utils/atomic-writer.js";
 
 export type { LookTone, UILanguage, UserSettings } from "@look/shared/types";
 
@@ -256,7 +256,12 @@ export class UserSettingsStore {
 				return { settings: { ...UI_DEFAULTS, ...parsed }, migrated };
 			}
 		} catch (err) {
-			console.warn("[Look] Failed to load ui-settings.json, using defaults:", err);
+			// Backup corrupt content so a later writeUi() cannot overwrite the only copy.
+			const backupPath = backupCorruptFile(this.uiSettingsPath);
+			console.warn(
+				`[Look] ui-settings.json is corrupt${backupPath ? ` (backup: ${backupPath})` : ""}, using defaults:`,
+				err,
+			);
 		}
 		return { settings: { ...UI_DEFAULTS }, migrated: false };
 	}
