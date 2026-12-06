@@ -912,7 +912,6 @@ async function proveNewSession(state, timeoutMs) {
 			afterNames.some((n) => axNamesEqual(n, "chat input")) ||
 			afterNames.some((n) => axNamesEqual(n, "New chat"));
 		if ((draftGrew || jsonlGrew) && uiReady) break;
-		if (draftGrew || jsonlGrew) break;
 		await sleep(700);
 	}
 	afterDrafts = readSessionDraftCount(state.lookHome);
