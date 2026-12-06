@@ -14,7 +14,12 @@ import { ensureProjectSharedDir, getProjectSharedDir } from "@look/shared/look-s
 import type { FileTreeNode, MainToRendererEvent } from "@look/shared/types";
 import type { FSWatcher } from "chokidar";
 import chokidar from "chokidar";
-import { containsSensitiveImportPath, isHomeDirectory, isSensitivePath } from "../security/sensitive-paths.js";
+import {
+	canonicalizePath,
+	containsSensitiveImportPath,
+	isHomeDirectory,
+	isSensitivePath,
+} from "../security/sensitive-paths.js";
 import { resolveInsideRoot } from "./path-guard.js";
 
 export type WorkspaceFileServiceEventCallback = (event: MainToRendererEvent) => void;
@@ -205,12 +210,14 @@ export class WorkspaceFileService {
 		if (!homeDir) {
 			throw new Error("Cannot determine user home directory for import");
 		}
+		const canonHome = canonicalizePath(homeDir);
 		const imported: string[] = [];
 		const outcomes = await Promise.allSettled(
 			sources.map(async (source) => {
 				const resolved = path.isAbsolute(source) ? path.resolve(source) : path.resolve(homeDir, source);
-				const prefix = homeDir.endsWith(path.sep) ? homeDir : `${homeDir}${path.sep}`;
-				if (resolved !== homeDir && !resolved.startsWith(prefix)) {
+				const canonResolved = canonicalizePath(resolved);
+				const homePrefix = canonHome.endsWith(path.sep) ? canonHome : `${canonHome}${path.sep}`;
+				if (canonResolved !== canonHome && !canonResolved.startsWith(homePrefix)) {
 					throw new Error(`Import source must be within the user home directory: ${source}`);
 				}
 				// Same sensitive boundary as file:read / shared:export. Without this,
