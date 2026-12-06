@@ -134,7 +134,11 @@ export const settingsRouter: IpcRouter = (ctx, register) => {
 	register("settings:update-custom-provider", async (data) => {
 		const payload = guardObject(data.payload, "payload");
 		const name = guardString(payload.name, "payload.name");
-		const patch = guardObject(payload.patch, "payload.patch") as Partial<CustomProviderInput>;
+		const patch = { ...(guardObject(payload.patch, "payload.patch") as Partial<CustomProviderInput>) };
+		// Masked values mean "leave existing key" — never persist bullets as a key.
+		if (typeof patch.apiKey === "string" && (patch.apiKey.includes("••••") || patch.apiKey === "••••••••")) {
+			delete patch.apiKey;
+		}
 		ctx.model.customProviders.update(name, patch);
 		return { success: true };
 	});
@@ -146,7 +150,10 @@ export const settingsRouter: IpcRouter = (ctx, register) => {
 	});
 
 	register("settings:list-custom-providers", async () => {
-		return { success: true, providers: ctx.model.customProviders.list() };
+		const providers = ctx.model.customProviders
+			.list()
+			.map((cp) => (cp.apiKey ? { ...cp, apiKey: maskSecret(cp.apiKey) } : { ...cp }));
+		return { success: true, providers };
 	});
 
 	register("settings:test-custom-provider", async (data) => {
