@@ -111,6 +111,7 @@ Type: rule
 - Custom home: `vi.stubEnv("LOOK_HOME", dir)` + `vi.resetModules()` in `beforeEach`, then **dynamic-import** modules under test. Reference: `apps/electron/test/main/project-service-migration.test.ts`.
 - Built-in agents appear under `<LOOK_HOME>/agents/marketplace/` only after `syncLookDefaultAgents(...)`. Tests that call `discoverAgents` must seed first.
 - Prefer targeted Vitest runs locally; full `npm test` is for pre-commit / cross-module / CI (see `CLAUDE.md`).
+- **Node engine** → root `engines.node` is `>=22.19.0`, `.nvmrc` pins 22.19+, and `.npmrc` sets `engine-strict=true`. Enforced by `apps/electron/test/node-engine-strict.test.ts`.
 
 ---
 
