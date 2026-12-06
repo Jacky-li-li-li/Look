@@ -169,4 +169,82 @@ describe("shared:import sensitive re-export", () => {
 		await service.importToShared(projectId, [path.join(homeDir, "ok.txt")]);
 		expect(fs.readFileSync(path.join(sharedDir, "ok.txt"), "utf8")).toBe("safe\n");
 	});
+
+	it("rejects importing $HOME itself even when LOOK_HOME is inside home", async () => {
+		await expect(service.importToShared(projectId, [homeDir])).rejects.toThrow(/sensitive location/);
+		expect(fs.existsSync(path.join(sharedDir, ".ssh"))).toBe(false);
+		expect(fs.existsSync(path.join(sharedDir, "id_rsa"))).toBe(false);
+		expect(fs.existsSync(path.join(sharedDir, path.basename(homeDir)))).toBe(false);
+	});
+
+	it("rejects a symlink whose realpath is $HOME", async () => {
+		const link = path.join(homeDir, "my-home");
+		fs.symlinkSync(homeDir, link);
+		await expect(service.importToShared(projectId, [link])).rejects.toThrow(/sensitive location/);
+		expect(fs.existsSync(path.join(sharedDir, "my-home"))).toBe(false);
+		expect(fs.existsSync(path.join(sharedDir, ".ssh"))).toBe(false);
+	});
+
+	it("rejects a directory whose subtree contains a symlink into ~/.ssh", async () => {
+		const docs = path.join(homeDir, "Documents");
+		fs.mkdirSync(docs, { recursive: true });
+		fs.writeFileSync(path.join(docs, "notes.txt"), "ok\n");
+		fs.symlinkSync(path.join(homeDir, ".ssh"), path.join(docs, "keys"));
+		await expect(service.importToShared(projectId, [docs])).rejects.toThrow(/sensitive location/);
+		expect(fs.existsSync(path.join(sharedDir, "Documents"))).toBe(false);
+		expect(fs.existsSync(path.join(sharedDir, "keys"))).toBe(false);
+	});
+
+	it("still allows an ordinary directory with no sensitive descendants", async () => {
+		const docs = path.join(homeDir, "Documents");
+		fs.mkdirSync(docs, { recursive: true });
+		fs.writeFileSync(path.join(docs, "notes.txt"), "ok\n");
+		await service.importToShared(projectId, [docs]);
+		expect(fs.readFileSync(path.join(sharedDir, "Documents", "notes.txt"), "utf8")).toBe("ok\n");
+	});
+});
+
+describe("shared:import $HOME when LOOK_HOME is outside home", () => {
+	const projectId = "proj-import-home-outside";
+	let tempDir = "";
+	let homeDir = "";
+	let lookHome = "";
+	let sharedDir = "";
+	let service: import("../src/main/workspace/workspace-file-service.js").WorkspaceFileService;
+
+	beforeEach(async () => {
+		tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "look-shared-home-out-"));
+		homeDir = path.join(tempDir, "home");
+		lookHome = path.join(tempDir, "look-home");
+		fs.mkdirSync(path.join(homeDir, ".ssh"), { recursive: true });
+		fs.mkdirSync(lookHome, { recursive: true });
+		fs.writeFileSync(path.join(homeDir, ".ssh", "id_rsa"), "SECRET_PRIVATE_KEY\n");
+		fs.writeFileSync(path.join(homeDir, "ok.txt"), "safe\n");
+		vi.stubEnv("HOME", homeDir);
+		vi.stubEnv("LOOK_HOME", lookHome);
+		vi.resetModules();
+
+		const [{ WorkspaceFileService }, { getProjectSharedDir }] = await Promise.all([
+			import("../src/main/workspace/workspace-file-service.js"),
+			import("@look/shared/look-storage"),
+		]);
+		service = new WorkspaceFileService();
+		sharedDir = getProjectSharedDir(projectId);
+		fs.mkdirSync(sharedDir, { recursive: true });
+	});
+
+	afterEach(async () => {
+		await service?.dispose();
+		vi.unstubAllEnvs();
+		vi.resetModules();
+		fs.rmSync(tempDir, { recursive: true, force: true });
+	});
+
+	it("rejects importing $HOME and does not copy ~/.ssh into shared", async () => {
+		await expect(service.importToShared(projectId, [homeDir])).rejects.toThrow(/sensitive location/);
+		expect(fs.existsSync(path.join(sharedDir, ".ssh"))).toBe(false);
+		expect(fs.existsSync(path.join(sharedDir, "id_rsa"))).toBe(false);
+		expect(fs.existsSync(path.join(sharedDir, path.basename(homeDir)))).toBe(false);
+		expect(fs.readdirSync(sharedDir)).toEqual([]);
+	});
 });
