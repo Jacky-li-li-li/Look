@@ -3,12 +3,41 @@ import os from "node:os";
 import path from "node:path";
 import { getLookDir } from "@look/shared/look-storage";
 
+/**
+ * Collapse firmlinks / intermediate symlinks so lexical and realpath forms of
+ * the same directory compare equal (e.g. macOS `/var` vs `/private/var`).
+ * Existing paths use realpath; missing paths realpath the nearest ancestor and
+ * rejoin the remainder so not-yet-created targets still canonicalize.
+ */
+export function canonicalizePath(input: string): string {
+	const resolved = path.resolve(input);
+	try {
+		return fs.realpathSync(resolved);
+	} catch {
+		const parts: string[] = [];
+		let ancestor = resolved;
+		while (true) {
+			parts.unshift(path.basename(ancestor));
+			const parent = path.dirname(ancestor);
+			if (parent === ancestor) {
+				return resolved;
+			}
+			try {
+				return path.join(fs.realpathSync(parent), ...parts);
+			} catch {
+				ancestor = parent;
+			}
+		}
+	}
+}
+
 function resolveHomeDir(): string {
-	return os.homedir() || process.env.HOME || process.env.USERPROFILE || "";
+	const home = os.homedir() || process.env.HOME || process.env.USERPROFILE || "";
+	return home ? canonicalizePath(home) : "";
 }
 
 function samePath(a: string, b: string): boolean {
-	return path.resolve(a) === path.resolve(b);
+	return canonicalizePath(a) === canonicalizePath(b);
 }
 
 /** Whether `resolved` is the user home directory itself (not a child of it). */
@@ -30,6 +59,7 @@ const LIBRARY_BLOCKED_SEGMENTS = [
 	"WebKit",
 ];
 
+/** Both sides must already be canonical (realpath / canonicalizePath). */
 function isInside(root: string, resolved: string): boolean {
 	if (resolved === root) return true;
 	const rel = path.relative(root, resolved);
@@ -38,14 +68,18 @@ function isInside(root: string, resolved: string): boolean {
 
 /**
  * Whether a resolved absolute path hits a sensitive area (read and write).
- * `resolved` should be the path.resolve() lexical form; for existing paths
- * callers may pass the realpath result to re-check symlink escapes.
+ * Lexical and realpath forms are equivalent: both sides are canonicalized so
+ * macOS `/var` vs `/private/var` (and any symlink prefix) cannot bypass the
+ * home / LOOK_HOME / Library checks.
  */
-export function isSensitivePath(resolved: string): boolean {
-	const home = os.homedir();
+export function isSensitivePath(input: string): boolean {
+	const home = resolveHomeDir();
 	if (!home) return false;
 
-	const lookDir = getLookDir();
+	const resolved = canonicalizePath(input);
+	const lookDirRaw = getLookDir();
+	const lookDir = lookDirRaw ? canonicalizePath(lookDirRaw) : "";
+
 	if (lookDir && isInside(lookDir, resolved)) {
 		const relLook = path.relative(lookDir, resolved);
 		const first = relLook.split(path.sep)[0] ?? "";
@@ -77,6 +111,9 @@ export function isSensitivePath(resolved: string): boolean {
  * symlink to a sensitive path) into shared/. The starting directory is
  * not re-checked; callers must already have rejected a sensitive or
  * home-root source.
+ *
+ * Dangling symlinks are not skipped: the link target is resolved and checked
+ * the same way as a live realpath.
  */
 export async function containsSensitiveImportPath(dir: string): Promise<boolean> {
 	const home = resolveHomeDir();
@@ -109,6 +146,16 @@ export async function containsSensitiveImportPath(dir: string): Promise<boolean>
 			try {
 				real = await fs.promises.realpath(full);
 			} catch {
+				// Dangling / unreadable symlink: still inspect the link target.
+				if (entry.isSymbolicLink()) {
+					try {
+						const linkTarget = await fs.promises.readlink(full);
+						const resolvedTarget = path.resolve(path.dirname(full), linkTarget);
+						if (forbidden(resolvedTarget)) return true;
+					} catch {
+						// ignore unreadable link
+					}
+				}
 				continue;
 			}
 			if (forbidden(real)) return true;

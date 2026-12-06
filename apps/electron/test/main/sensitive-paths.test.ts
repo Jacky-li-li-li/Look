@@ -125,6 +125,45 @@ describe("isHomeDirectory / containsSensitiveImportPath", () => {
 		expect(await containsSensitiveImportPath(docs)).toBe(true);
 	});
 
+	it("detects sensitive paths through a symlink prefix (macOS /var stand-in)", async () => {
+		// Reach the same home via an intermediate directory symlink so lexical
+		// HOME (/alias/home) and realpath (/real/home) differ — the portable
+		// stand-in for macOS `/var` vs `/private/var`. Without canonicalization
+		// isInside / samePath return false and this assertion fails on Linux too.
+		const base = fs.mkdtempSync(path.join(os.tmpdir(), "look-canon-prefix-"));
+		const realRoot = path.join(base, "real");
+		const aliasRoot = path.join(base, "alias");
+		fs.mkdirSync(path.join(realRoot, "home", ".ssh"), { recursive: true });
+		fs.mkdirSync(path.join(realRoot, "home", "Documents"), { recursive: true });
+		fs.writeFileSync(path.join(realRoot, "home", ".ssh", "id_rsa"), "SECRET\n");
+		fs.symlinkSync(realRoot, aliasRoot);
+		const lexicalHome = path.join(aliasRoot, "home");
+		const lookHomeViaAlias = path.join(lexicalHome, ".look");
+		fs.mkdirSync(path.join(realRoot, "home", ".look"), { recursive: true });
+		vi.stubEnv("HOME", lexicalHome);
+		vi.stubEnv("LOOK_HOME", lookHomeViaAlias);
+		try {
+			const { containsSensitiveImportPath, isHomeDirectory, isSensitivePath } = await loadSensitivePaths();
+			const realHome = fs.realpathSync(lexicalHome);
+			expect(path.resolve(lexicalHome)).not.toBe(realHome);
+			expect(isHomeDirectory(realHome)).toBe(true);
+			expect(isSensitivePath(path.join(realHome, ".ssh", "id_rsa"))).toBe(true);
+			const docs = path.join(lexicalHome, "Documents");
+			fs.symlinkSync(path.join(lexicalHome, ".ssh"), path.join(docs, "keys"));
+			expect(await containsSensitiveImportPath(docs)).toBe(true);
+		} finally {
+			fs.rmSync(base, { recursive: true, force: true });
+		}
+	});
+
+	it("treats a dangling symlink into ~/.ssh as sensitive", async () => {
+		const { containsSensitiveImportPath } = await loadSensitivePaths();
+		const docs = path.join(tempHome, "Documents");
+		const danglingTarget = path.join(tempHome, ".ssh", "missing-key");
+		fs.symlinkSync(danglingTarget, path.join(docs, "dangling-key"));
+		expect(await containsSensitiveImportPath(docs)).toBe(true);
+	});
+
 	it("allows an ordinary directory with no sensitive descendants", async () => {
 		const { containsSensitiveImportPath } = await loadSensitivePaths();
 		expect(await containsSensitiveImportPath(path.join(tempHome, "Documents"))).toBe(false);

@@ -248,3 +248,64 @@ describe("shared:import $HOME when LOOK_HOME is outside home", () => {
 		expect(fs.readdirSync(sharedDir)).toEqual([]);
 	});
 });
+
+describe("shared:import through a symlink-prefixed HOME", () => {
+	const projectId = "proj-import-canon-prefix";
+	let base = "";
+	let homeDir = "";
+	let lookHome = "";
+	let sharedDir = "";
+	let service: import("../src/main/workspace/workspace-file-service.js").WorkspaceFileService;
+
+	beforeEach(async () => {
+		base = fs.mkdtempSync(path.join(os.tmpdir(), "look-shared-canon-"));
+		const realRoot = path.join(base, "real");
+		const aliasRoot = path.join(base, "alias");
+		fs.mkdirSync(path.join(realRoot, "home", ".ssh"), { recursive: true });
+		fs.mkdirSync(path.join(realRoot, "home", ".look"), { recursive: true });
+		fs.mkdirSync(path.join(realRoot, "home", "Documents"), { recursive: true });
+		fs.writeFileSync(path.join(realRoot, "home", ".ssh", "id_rsa"), "SECRET_PRIVATE_KEY\n");
+		fs.writeFileSync(path.join(realRoot, "home", "ok.txt"), "safe\n");
+		fs.symlinkSync(realRoot, aliasRoot);
+		homeDir = path.join(aliasRoot, "home");
+		lookHome = path.join(homeDir, ".look");
+		vi.stubEnv("HOME", homeDir);
+		vi.stubEnv("LOOK_HOME", lookHome);
+		vi.resetModules();
+
+		const [{ WorkspaceFileService }, { getProjectSharedDir }] = await Promise.all([
+			import("../src/main/workspace/workspace-file-service.js"),
+			import("@look/shared/look-storage"),
+		]);
+		service = new WorkspaceFileService();
+		sharedDir = getProjectSharedDir(projectId);
+		fs.mkdirSync(sharedDir, { recursive: true });
+	});
+
+	afterEach(async () => {
+		await service?.dispose();
+		vi.unstubAllEnvs();
+		vi.resetModules();
+		fs.rmSync(base, { recursive: true, force: true });
+	});
+
+	it("rejects symlink-to-sensitive and subtree symlink when HOME is reached via a prefix symlink", async () => {
+		expect(path.resolve(homeDir)).not.toBe(fs.realpathSync(homeDir));
+
+		const link = path.join(homeDir, "not-secret.txt");
+		fs.symlinkSync(path.join(homeDir, ".ssh", "id_rsa"), link);
+		await expect(service.importToShared(projectId, [link])).rejects.toThrow(/sensitive location/);
+
+		const homeLink = path.join(homeDir, "my-home");
+		fs.symlinkSync(homeDir, homeLink);
+		await expect(service.importToShared(projectId, [homeLink])).rejects.toThrow(/sensitive location/);
+
+		const docs = path.join(homeDir, "Documents");
+		fs.writeFileSync(path.join(docs, "notes.txt"), "ok\n");
+		fs.symlinkSync(path.join(homeDir, ".ssh"), path.join(docs, "keys"));
+		await expect(service.importToShared(projectId, [docs])).rejects.toThrow(/sensitive location/);
+
+		await service.importToShared(projectId, [path.join(homeDir, "ok.txt")]);
+		expect(fs.readFileSync(path.join(sharedDir, "ok.txt"), "utf8")).toBe("safe\n");
+	});
+});
